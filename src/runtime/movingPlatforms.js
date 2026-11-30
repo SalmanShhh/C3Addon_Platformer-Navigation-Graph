@@ -24,6 +24,11 @@ import { globalNavManager } from "./navigationManager.js";
 //     type "ride" (tag "moving_platform") between the static ledges at the two
 //     ends of the platform's travel, so the existing portal ACEs and triggers
 //     (On portal entry, Pause at portal, PortalCountByTag...) work with it.
+//     Up-and-down movers also link ledges they line up with mid-travel
+//     (_levelCrossing), platforms in a row form one link across the chain
+//     (_syncRideChains; sideways neighbours are learned by watching them
+//     meet, _watchPlatformMeetings), and platforms too fast to ride get none
+//     (_unrideableReason).
 //  4. The RIDE state machine (_updateRide, portalState "riding") has four
 //     phases: WAIT at the ledge for the platform, BOARD, RIDE (Platform physics
 //     carries the character), ALIGHT at the far ledge. A Find path issued
@@ -47,6 +52,9 @@ const TILE_UNKNOWN = -2;         // snapshot cell not read yet (empty tiles read
 // cross when there is no other way).
 const MOVER_DANGER_SEVERITY = 8;
 const RIDE_TAG = "moving_platform";
+// A platform is only ridden if, where it lines up with a ledge, its deck stays
+// within a step of it for at least two frames at 60 fps (speed <= step / (2/60))
+const STEP_WINDOW_RATE = 30;
 // Sine movements that never change the collision shape or position
 const NON_GEOMETRIC_SINE = new Set(["opacity", "value-only", "z-elevation"]);
 
@@ -331,6 +339,8 @@ export default {
       let orphans = null;
       for (const [id, portal] of portalsMap) {
         if (!portal.ride) continue;
+        // Chain links are rebuilt by the watcher's first chain pass
+        if (portal.ride.chain) { (orphans ??= []).push(id); continue; }
         const rec = st.recs.get(portal.ride.platUid);
         if (rec && !rec.ridePortalId) rec.ridePortalId = id;
         else (orphans ??= []).push(id);
@@ -684,7 +694,10 @@ export default {
       st.destroyed.length = 0;
     }
 
-    if (st.listsDirty) this._rebuildMoverLists(st);
+    if (st.listsDirty) {
+      this._rebuildMoverLists(st);
+      st.chainsDirty = true; // a platform appeared, vanished, started or settled
+    }
     for (const rec of st.active) {
       if (this._pollMover(st, rec, now)) mapChanged = true;
     }
@@ -719,6 +732,8 @@ export default {
 
     // Danger areas over moving obstacles that cannot be ridden
     this._syncMoverDangerAreas(st);
+    // Platforms that might meet (for chains of sideways platforms)
+    this._watchPlatformMeetings(st);
 
     // Ride links: (re)place after every graph rebuild and whenever an
     // envelope changes. Only on a fully built graph.
@@ -728,9 +743,18 @@ export default {
     st.graphVersion = version;
     for (const rec of (rebuilt ? st.recs.values() : st.active)) {
       if (rebuilt || rec.linkDirty) {
+        // Its motion changed: meet its neighbours again before chaining it
+        if (rec.linkDirty) this._forgetMeetings(st, rec.uid);
         rec.linkDirty = false;
+        st.chainsDirty = true;
         if (rec.dynamic && rec.env && rec.env.established) this._syncRideLink(rec);
       }
+    }
+    // Chains of platforms (after single links: a platform with its own link
+    // is not part of a chain)
+    if (rebuilt || st.chainsDirty) {
+      st.chainsDirty = false;
+      this._syncRideChains(st);
     }
   },
 
@@ -755,13 +779,13 @@ export default {
     const cs = this.cellSize;
     for (const [uid, hid] of st.zones) {
       const rec = st.recs.get(uid);
-      if (!rec || !rec.dynamic || rec.ridePortalId) {
+      if (!rec || !rec.dynamic || rec.ridePortalId || rec.chainPortalId) {
         if (hazards.delete(hid)) this._markHazardCostsDirty();
         st.zones.delete(uid);
       }
     }
     for (const rec of st.active) {
-      if (!rec.dynamic || rec.ridePortalId) continue;
+      if (!rec.dynamic || rec.ridePortalId || rec.chainPortalId) continue;
       const box = this._moverDangerBox(rec);
       if (!box) continue;
       st.zoneRecs.push(rec);
@@ -1104,8 +1128,101 @@ export default {
     return best;
   },
 
+  /** Ledges beside a vertical mover's deck that the deck lines up with
+   *  somewhere along its travel (not only at its ends): the nearest static
+   *  node within two tiles on `side`, per row whose ground lies between the
+   *  deck's highest (hi) and lowest (lo) positions. Top row first. */
+  _ledgesAlongTravel(hi, lo, side) {
+    const cs = this.cellSize;
+    const out = [];
+    const step = side === "left" ? -1 : 1;
+    const gxStart = side === "left" ? this._toGX(hi.left - 1) : this._toGX(hi.right + 1);
+    const gyMin = this._toGY(hi.top - cs * 0.5) - 1, gyMax = this._toGY(lo.top + cs * 0.5) - 1;
+    for (let gy = gyMin; gy <= gyMax; gy++) {
+      const groundY = this._cellTop(gy + 1);
+      if (groundY < hi.top - cs * 0.5 || groundY > lo.top + cs * 0.5) continue;
+      for (let k = 0; k <= 2; k++) {
+        const node = this.getNode(gxStart + step * k, gy);
+        if (node) { out.push({ node, groundY }); break; }
+      }
+    }
+    return out;
+  },
+
+  /** For a platform moving up and down whose ends meet no ledge: two ledges
+   *  its deck lines up with on the way, as a bridge bobbing through floor
+   *  level (a ledge on each side, the pair closest in height) or a lift
+   *  passing floors (the highest and lowest ledge on one side). Returns the
+   *  two nodes and the platform positions where the deck is level with
+   *  each, or null. */
+  _levelCrossing(rec, hiPose, loPose) {
+    const hi = this._platformDeck(rec, hiPose), lo = this._platformDeck(rec, loPose);
+    const left = this._ledgesAlongTravel(hi, lo, "left");
+    const right = this._ledgesAlongTravel(hi, lo, "right");
+    let a = null, b = null;
+    if (left.length && right.length) {
+      let best = Infinity;
+      for (const l of left) {
+        for (const r of right) {
+          const d = Math.abs(l.groundY - r.groundY);
+          if (d < best) { best = d; a = l; b = r; }
+        }
+      }
+    } else {
+      const one = left.length ? left : right;
+      if (one.length < 2) return null;
+      a = one[0]; b = one[one.length - 1];
+    }
+    const levelWith = (ledge) => ({ x: hiPose.x, y: hiPose.y + (ledge.groundY - hi.top) });
+    return { nodeA: a.node, nodeB: b.node, endA: levelWith(a), endB: levelWith(b) };
+  },
+
+  /** Why a moving platform cannot be ridden reliably ("" when it can), from
+   *  its measured or Sine-read motion (amplitude, cycle):
+   *   - moving up and down, it accelerates downward faster than gravity: the
+   *     deck drops away from the rider at the top of its travel;
+   *   - where it lines up with a ledge (levelA / levelB, platform positions),
+   *     it moves too fast for its deck to stay within a step of the ledge for
+   *     two frames. Up and down: the speed at that height (zero at the ends
+   *     of travel, so lifts that stop at floors always pass). Sideways: a
+   *     Sine slows to a stop at its ends; other movements arrive at their
+   *     average speed.
+   *  Unrideable platforms get no ride link and are moving obstacles instead
+   *  (danger area, crossing timing). */
+  _unrideableReason(env, horizontal, levelA, levelB) {
+    const cs = this.cellSize;
+    const lo = horizontal ? env.minX.x : env.minY.y;
+    const hi = horizontal ? env.maxX.x : env.maxY.y;
+    const amp = (hi - lo) / 2, centre = (hi + lo) / 2;
+    // Angular speed of the back-and-forth (a sine's average speed is 2/pi of its peak)
+    const omega = env.cycle > 0 ? (2 * Math.PI) / env.cycle
+      : (env.speed > 0 && amp > 0 ? (env.speed * Math.PI) / (2 * amp) : 0);
+    if (!(omega > 0) || !(amp > 0)) return "";
+    if (horizontal) {
+      const arrival = env.sine ? 0 : env.speed;
+      if (arrival > cs * 0.75 * STEP_WINDOW_RATE) {
+        return "it reaches the ledges at " + Math.round(arrival) + " px/s, too fast to step on";
+      }
+      return "";
+    }
+    const gravity = this.platformProps.gravity || 1500;
+    const accel = amp * omega * omega;
+    if (accel > gravity * 0.9) {
+      return "it accelerates downward at " + Math.round(accel) + " px/s per second, faster than gravity";
+    }
+    for (const level of [levelA, levelB]) {
+      const d = Math.min(amp, Math.abs(level.y - centre));
+      const v = omega * Math.sqrt(amp * amp - d * d);
+      if (v > cs * 0.5 * STEP_WINDOW_RATE) {
+        return "it passes a ledge at " + Math.round(v) + " px/s, too fast to step on";
+      }
+    }
+    return "";
+  },
+
   /** Creates, moves, or removes the ride link of one moving platform so it
-   *  joins the static ledges at the two ends of its travel. The portal keeps
+   *  joins the static ledges at the two ends of its travel (or, for one
+   *  moving up and down, two ledges it lines up with on the way). The portal keeps
    *  its ID across updates; its geometry and cost are managed automatically. */
   _syncRideLink(rec) {
     const env = rec.env;
@@ -1117,22 +1234,56 @@ export default {
     const endA = horizontal ? env.minX : env.minY;
     const endB = horizontal ? env.maxX : env.maxY;
     // Board from the deck (collision shape), not the image's box
-    const nodeA = this._findBoardingNode(this._platformDeck(rec, endA), horizontal ? "left" : "any");
-    const nodeB = this._findBoardingNode(this._platformDeck(rec, endB), horizontal ? "right" : "any");
+    let nodeA = this._findBoardingNode(this._platformDeck(rec, endA), horizontal ? "left" : "any");
+    let nodeB = this._findBoardingNode(this._platformDeck(rec, endB), horizontal ? "right" : "any");
+    let levelA = endA, levelB = endB; // platform positions where each ledge is boarded
+    if ((!nodeA || !nodeB || nodeA === nodeB) && !horizontal) {
+      const c = this._levelCrossing(rec, env.minY, env.maxY);
+      if (c) { nodeA = c.nodeA; nodeB = c.nodeB; levelA = c.endA; levelB = c.endB; }
+    }
     if (!nodeA || !nodeB || nodeA === nodeB) { this._removeRideLink(rec); return; }
+    const unrideable = this._unrideableReason(env, horizontal, levelA, levelB);
+    if (unrideable) {
+      if (!rec.unrideable) this._log(`Moving platform ${rec.uid}: not rideable (${unrideable}); treated as a moving obstacle`);
+      rec.unrideable = true;
+      this._removeRideLink(rec);
+      return;
+    }
+    rec.unrideable = false;
 
     const speed = env.speed > 1 ? env.speed : 60;
     const dist = Math.hypot(nodeB.x - nodeA.x, nodeB.y - nodeA.y);
-    // Expected time = ride + average wait (half a cycle). Converted to the
-    // graph's walk-cost units through the walking speed, so A* weighs waiting
-    // for a platform honestly against walking around.
-    const seconds = dist / speed + (env.cycle > 0 ? env.cycle / 2 : 2);
-    const walkCellsPerSecond = (this.platformProps.maxSpeed || 200) / cs;
-    const cost = Math.max(1, seconds * walkCellsPerSecond * this.WALK_COST);
+    const cost = this._rideCost(dist / speed + (env.cycle > 0 ? env.cycle / 2 : 2));
+    const { portal, isNew } = this._placeRidePortal(rec.ridePortalId, nodeA, nodeB, cost, speed, {
+      platUid: rec.uid,
+      endA: { x: levelA.x, y: levelA.y },
+      endB: { x: levelB.x, y: levelB.y },
+      groundA: this._cellTop(nodeA.gy + 1),
+      groundB: this._cellTop(nodeB.gy + 1),
+      cycle: env.cycle || 0,
+    });
+    rec.ridePortalId = portal.id;
+    if (isNew) {
+      this._log(`Moving platform ${rec.uid}: ride link ${portal.id} between (${nodeA.gx},${nodeA.gy}) and (${nodeB.gx},${nodeB.gy})`);
+    }
+  },
 
+  /** A ride link's path cost from its expected time in seconds (riding plus
+   *  average waiting), converted to the graph's walk-cost units through the
+   *  walking speed, so A* weighs waiting for platforms honestly against
+   *  walking around. */
+  _rideCost(seconds) {
+    const walkCellsPerSecond = (this.platformProps.maxSpeed || 200) / this.cellSize;
+    return Math.max(1, seconds * walkCellsPerSecond * this.WALK_COST);
+  },
+
+  /** Creates or updates a ride-link portal (type "ride", tag moving_platform)
+   *  between two ledge nodes and wires it into the graph. The portal keeps
+   *  its ID across updates. Returns { portal, isNew }. */
+  _placeRidePortal(portalId, nodeA, nodeB, cost, speed, ride) {
     const portalsMap = this._getPortalsMap();
     const wired = this.graphGenerated && !this._graphBuild && !globalNavManager.isBuildInProgress(this.navKey);
-    let portal = rec.ridePortalId ? portalsMap.get(rec.ridePortalId) : null;
+    let portal = portalId ? portalsMap.get(portalId) : null;
     const isNew = !portal;
     if (portal) {
       if (wired) this._removePortalConnections(portal.id, portal);
@@ -1147,43 +1298,450 @@ export default {
         exitUid: null,
       };
       portalsMap.set(portal.id, portal);
-      rec.ridePortalId = portal.id;
     }
     Object.assign(portal, {
       entryX: nodeA.x, entryY: nodeA.y,
       exitX: nodeB.x, exitY: nodeB.y,
-      cost, speed,
-      ride: {
-        platUid: rec.uid,
-        endA: { x: endA.x, y: endA.y },
-        endB: { x: endB.x, y: endB.y },
-        groundA: this._cellTop(nodeA.gy + 1),
-        groundB: this._cellTop(nodeB.gy + 1),
-        cycle: env.cycle || 0,
-      },
+      cost, speed, ride,
     });
     if (wired) this._connectPortalToGraph(portal);
-    if (isNew) {
-      this._log(`Moving platform ${rec.uid}: ride link ${portal.id} between (${nodeA.gx},${nodeA.gy}) and (${nodeB.gx},${nodeB.gy})`);
+    return { portal, isNew };
+  },
+
+  /** Removes a ride-link portal by ID (0 = none). */
+  _removeRidePortal(portalId) {
+    if (!portalId) return;
+    const portalsMap = this._peekMapStore(globalNavManager.sharedPortals);
+    const portal = portalsMap ? portalsMap.get(portalId) : null;
+    if (portal) {
+      if (this.graphGenerated && !this._graphBuild) this._removePortalConnections(portal.id, portal);
+      portalsMap.delete(portal.id);
     }
   },
 
   /** Removes a platform's ride link (platform destroyed, settled, or its ends
    *  no longer meet a ledge). */
   _removeRideLink(rec) {
-    if (!rec.ridePortalId) return;
-    const portalsMap = this._peekMapStore(globalNavManager.sharedPortals);
-    const portal = portalsMap ? portalsMap.get(rec.ridePortalId) : null;
-    if (portal) {
-      if (this.graphGenerated && !this._graphBuild) this._removePortalConnections(portal.id, portal);
-      portalsMap.delete(portal.id);
-    }
+    this._removeRidePortal(rec.ridePortalId);
     rec.ridePortalId = 0;
+  },
+
+  /** Ride links across two or more moving platforms in a row: a ledge on
+   *  the left, each platform in turn, a ledge on the right. Neighbours must
+   *  line up with at most a short hop between their decks:
+   *   - two platforms moving up and down: their sideways position never
+   *     changes, so it is geometry (side by side, height ranges overlap);
+   *   - any pair with a sideways mover: whether they ever meet depends on
+   *     timing, so it is learned by watching (_watchPlatformMeetings) and a
+   *     chain through them appears once they have been seen to meet.
+   *  One link per chain, rebuilt when the graph is rebuilt or a platform's
+   *  motion or meetings change (st.chainsDirty). Platforms with a link of
+   *  their own, or too fast to ride, are not used. ride.hops[k]: crossing k
+   *  (0 = ledge A onto the first platform, then platform to platform, last =
+   *  onto ledge B) is too wide to walk across. ride.needsHop: some gap
+   *  is too wide to walk across, so Walk Only does not use it. Also lists
+   *  the pairs worth watching (st.meetPairs). */
+  _syncRideChains(st) {
+    const cs = this.cellSize;
+    const WALK_GAP = cs * 0.5;   // gaps any character can walk across
+    const HOP_GAP = cs * 2;      // widest gap between neighbouring decks
+    const meetings = st.meetings || (st.meetings = new Map());
+    const stops = [];
+    for (const rec of st.recs.values()) {
+      rec.chainPortalId = 0;
+      const env = rec.env;
+      if (!rec.dynamic || rec.ridePortalId || !env || !env.established) continue;
+      const rangeX = env.maxX.x - env.minX.x, rangeY = env.maxY.y - env.minY.y;
+      if (Math.max(rangeX, rangeY) < cs) continue;
+      const sideways = rangeX > rangeY;
+      if (sideways ? this._unrideableReason(env, true, env.minX, env.maxX)
+                   : this._unrideableReason(env, false, env.minY, env.maxY)) continue;
+      // Deck at the ends of its travel; the ledges it can be boarded from on
+      // each side, with the platform position where it lines up with each
+      const a = this._platformDeck(rec, sideways ? env.minX : env.minY);
+      const b = this._platformDeck(rec, sideways ? env.maxX : env.maxY);
+      let leftLedges, rightLedges;
+      if (sideways) {
+        const ledgeAt = (deck, pose, side) => {
+          const node = this._findBoardingNode(deck, side);
+          return node ? [{ node, groundY: this._cellTop(node.gy + 1), level: { x: pose.x, y: pose.y } }] : [];
+        };
+        leftLedges = ledgeAt(a, env.minX, "left");
+        rightLedges = ledgeAt(b, env.maxX, "right");
+      } else {
+        const level = (l) => ({ ...l, level: { x: env.minY.x, y: env.minY.y + (l.groundY - a.top) } });
+        leftLedges = this._ledgesAlongTravel(a, b, "left").map(level);
+        rightLedges = this._ledgesAlongTravel(a, b, "right").map(level);
+      }
+      stops.push({
+        rec, sideways, leftLedges, rightLedges,
+        left: Math.min(a.left, b.left), right: Math.max(a.right, b.right),
+        topMin: Math.min(a.top, b.top), topMax: Math.max(a.top, b.top),
+        next: null, gapNext: Infinity,
+      });
+    }
+    // Each platform's nearest neighbour to the right that it lines up with;
+    // pairs with a sideways mover that could meet are watched
+    const pairs = [];
+    for (const a of stops) {
+      for (const b of stops) {
+        if (a === b) continue;
+        if (a.topMin > b.topMax + cs * 0.5 || b.topMin > a.topMax + cs * 0.5) continue; // never level
+        let gap;
+        if (!a.sideways && !b.sideways) {
+          gap = b.left - a.right;
+          if (gap < -2 || gap > HOP_GAP) continue;
+        } else {
+          if (a.rec.uid < b.rec.uid && b.left - a.right <= HOP_GAP && a.left - b.right <= HOP_GAP) {
+            pairs.push([a.rec, b.rec]); // travel ranges come within a hop
+          }
+          gap = meetings.get(a.rec.uid + ">" + b.rec.uid);
+          if (gap === undefined) continue; // not seen to meet (yet)
+        }
+        if (gap < a.gapNext) { a.next = b; a.gapNext = gap; }
+      }
+    }
+    st.meetPairs = pairs;
+
+    // Chains: start beside a ledge on the left, follow the neighbours until
+    // one has a ledge on its right
+    const desired = new Map(); // "uid,uid,..." -> chain
+    for (const a of stops) {
+      if (!a.next || !a.leftLedges.length) continue;
+      const chain = [a];
+      let last = null;
+      for (let cur = a; cur.next && !chain.includes(cur.next); ) {
+        cur = cur.next;
+        chain.push(cur);
+        if (cur.rightLedges.length) { last = cur; break; }
+      }
+      if (!last) continue;
+      // The two ledges closest in height
+      let la = null, lb = null, best = Infinity;
+      for (const l of a.leftLedges) {
+        for (const r of last.rightLedges) {
+          const d = Math.abs(l.groundY - r.groundY);
+          if (d < best) { best = d; la = l; lb = r; }
+        }
+      }
+      // Crossings in riding order: ledge A, platform to platform, ledge B
+      const gaps = [a.left - (this._cellLeft(la.node.gx) + cs)];
+      for (let i = 0; i < chain.length - 1; i++) gaps.push(chain[i].gapNext);
+      gaps.push(this._cellLeft(lb.node.gx) - last.right);
+      const hops = gaps.map((g) => g > WALK_GAP);
+      desired.set(chain.map((c) => c.rec.uid).join(","), {
+        chain, la, lb, hops, needsHop: hops.includes(true),
+      });
+    }
+
+    const live = st.chainPortals || (st.chainPortals = new Map()); // key -> portal id
+    for (const [key, id] of live) {
+      if (!desired.has(key)) { this._removeRidePortal(id); live.delete(key); }
+    }
+    for (const [key, c] of desired) {
+      const first = c.chain[0], last = c.chain[c.chain.length - 1];
+      const nodeA = c.la.node, nodeB = c.lb.node;
+      // Expected time: walking across plus waiting half a cycle per platform
+      let wait = 0, cycle = 0;
+      for (const stop of c.chain) {
+        const t = stop.rec.env.cycle || 0;
+        wait += t > 0 ? t / 2 : 2;
+        cycle = Math.max(cycle, t);
+      }
+      const walkSpeed = this.platformProps.maxSpeed || 200;
+      const cost = this._rideCost(Math.hypot(nodeB.x - nodeA.x, nodeB.y - nodeA.y) / walkSpeed + wait);
+      const speed = first.rec.env.speed > 1 ? first.rec.env.speed : 60;
+      const { portal, isNew } = this._placeRidePortal(live.get(key), nodeA, nodeB, cost, speed, {
+        platUid: first.rec.uid,
+        chain: c.chain.map((stop) => stop.rec.uid),
+        endA: c.la.level,
+        endB: c.lb.level,
+        groundA: c.la.groundY,
+        groundB: c.lb.groundY,
+        cycle,
+        hops: c.hops,
+        needsHop: c.needsHop,
+      });
+      live.set(key, portal.id);
+      for (const stop of c.chain) stop.rec.chainPortalId = portal.id;
+      if (isNew) {
+        this._log(`Moving platforms ${key}: ride link ${portal.id} across ${c.chain.length} platforms between (${nodeA.gx},${nodeA.gy}) and (${nodeB.gx},${nodeB.gy})${c.needsHop ? " (needs a hop, so not for Walk Only)" : ""}`);
+      }
+    }
+  },
+
+  /** Watches the pairs of platforms that might meet (st.meetPairs, set by
+   *  the chain pass: at least one moves sideways and their travel comes
+   *  within a hop). When their decks are level and within a hop of each
+   *  other, the meeting is remembered (st.meetings: "left>right" uid pair ->
+   *  smallest gap seen) and the chains are rebuilt. Once per map per tick:
+   *  two box reads and a few comparisons per pair, whatever the number of
+   *  characters. */
+  _watchPlatformMeetings(st) {
+    const pairs = st.meetPairs;
+    if (!pairs || pairs.length === 0) return;
+    const cs = this.cellSize;
+    for (const [ra, rb] of pairs) {
+      let da, db;
+      try {
+        da = this._platformDeck(ra, ra.inst.getBoundingBox());
+        db = this._platformDeck(rb, rb.inst.getBoundingBox());
+      } catch (e) {
+        continue; // destroyed: the next chain pass drops the pair
+      }
+      if (Math.abs(da.top - db.top) > cs * 0.5) continue;
+      this._noteMeeting(st, ra.uid, rb.uid, db.left - da.right);
+      this._noteMeeting(st, rb.uid, ra.uid, da.left - db.right);
+    }
+  },
+
+  /** Records that platform `rightUid` met platform `leftUid` on its right
+   *  with `gap` px between their decks (within a hop). Chains are rebuilt
+   *  when a pair meets for the first time, or first comes close enough to
+   *  walk across. */
+  _noteMeeting(st, leftUid, rightUid, gap) {
+    const cs = this.cellSize;
+    if (gap < -cs || gap > cs * 2) return;
+    gap = Math.max(0, gap);
+    const meetings = st.meetings || (st.meetings = new Map());
+    const key = leftUid + ">" + rightUid;
+    const seen = meetings.get(key);
+    if (seen !== undefined && gap >= seen) return;
+    meetings.set(key, gap);
+    if (seen === undefined || (seen > cs * 0.5 && gap <= cs * 0.5)) st.chainsDirty = true;
+  },
+
+  /** Forgets the meetings of a platform whose motion changed. */
+  _forgetMeetings(st, uid) {
+    if (!st.meetings) return;
+    const prefix = uid + ">", suffix = ">" + uid;
+    for (const key of st.meetings.keys()) {
+      if (key.startsWith(prefix) || key.endsWith(suffix)) st.meetings.delete(key);
+    }
   },
 
   // ==========================================================================
   // Ride execution (portalState "riding")
   // ==========================================================================
+
+  // ==========================================================================
+  // Paths that end or start on a moving platform's deck. The graph has no
+  // nodes on moving decks, so such paths use a ride step with a plan
+  // (waypoint.ridePlan: { towardB, legs, offsetX? }): which way to ride the
+  // link, which platforms, and optionally a spot on the last deck to stop at.
+  // ==========================================================================
+
+  /** The rideable moving platform (one with a ride link, or part of a chain)
+   *  whose deck is at (x, y): over the deck from its surface up to a
+   *  character height plus a tile above it, or inside the platform. For a
+   *  platform moving up and down, anywhere in that column over its whole
+   *  travel counts (its sideways position never changes, so a click where it
+   *  will be is clear). Returns { rec, portal, x, y, offsetX } (offsetX from
+   *  the deck's left edge, so the spot moves with the platform), or null. */
+  _platformGoalAt(x, y) {
+    const st = globalNavManager.movers.get(this.navKey);
+    if (!st) return null;
+    const portals = this._peekMapStore(globalNavManager.sharedPortals);
+    if (!portals) return null;
+    const above = (this.characterHeight || this.cellSize) + this.cellSize;
+    for (const rec of st.recs.values()) {
+      const portalId = rec.ridePortalId || rec.chainPortalId;
+      if (!rec.dynamic || !portalId) continue;
+      const portal = portals.get(portalId);
+      if (!portal || !portal.ride) continue;
+      let deck;
+      try { deck = this._platformDeck(rec, rec.inst.getBoundingBox()); } catch (e) { continue; }
+      let top = deck.top, bottom = deck.bottom;
+      const env = rec.env;
+      if (env && env.established && env.maxY.y - env.minY.y > env.maxX.x - env.minX.x) {
+        top = Math.min(top, this._platformDeck(rec, env.minY).top);
+        bottom = Math.max(bottom, this._platformDeck(rec, env.maxY).bottom);
+      }
+      if (x < deck.left || x > deck.right || y < top - above || y > bottom) continue;
+      return { rec, portal, x, y, offsetX: x - deck.left };
+    }
+    return null;
+  },
+
+  /** The rideable moving platform this character stands on, or null. */
+  _platformUnderfoot() {
+    const st = globalNavManager.movers.get(this.navKey);
+    if (!st) return null;
+    for (const rec of st.recs.values()) {
+      if (rec.dynamic && (rec.ridePortalId || rec.chainPortalId) && this._standingOnPlatform(rec)) return rec;
+    }
+    return null;
+  },
+
+  /** A ride step following `plan` (see the section comment), ending at (x, y). */
+  _rideStep(portal, x, y, plan) {
+    return {
+      x, y, node: null, action: "portal_ride", portalId: portal.id,
+      speed: 0, peakHeight: 0, requiresDoubleJump: false, requiresMomentum: false,
+      ridePlan: plan,
+    };
+  },
+
+  /** The first waypoint of a path that starts where the character stands. */
+  _hereWaypoint() {
+    return { x: this.instance.x, y: this.instance.y, node: null, action: "start",
+      speed: 0, peakHeight: 0, requiresDoubleJump: false, requiresMomentum: false };
+  },
+
+  /** For the closest-point fallback (Find path in nearest mode): a path to
+   *  the point on a reachable platform's deck nearest the target, when that
+   *  is clearly closer to the target than `bestDist` (the best point on
+   *  fixed ground). Platforms are tried nearest first; null when none helps.
+   *  Platforms moving up and down count at any height of their travel. */
+  _pathToNearestDeck(startX, startY, targetX, targetY, bestDist) {
+    const st = globalNavManager.movers.get(this.navKey);
+    if (!st) return null;
+    const cs = this.cellSize;
+    const halfW = (this.characterWidth || cs) / 2;
+    const candidates = [];
+    for (const rec of st.recs.values()) {
+      if (!rec.dynamic || !(rec.ridePortalId || rec.chainPortalId)) continue;
+      const link = this._rideLinkOf(rec);
+      if (!link) continue;
+      let deck;
+      try { deck = this._platformDeck(rec, rec.inst.getBoundingBox()); } catch (e) { continue; }
+      if (deck.right - deck.left < halfW * 2) continue;
+      // Nearest standing spot on the deck, at the height nearest the target
+      let top = deck.top, low = deck.top;
+      const env = rec.env;
+      if (env && env.established && env.maxY.y - env.minY.y > env.maxX.x - env.minX.x) {
+        top = this._platformDeck(rec, env.minY).top;
+        low = this._platformDeck(rec, env.maxY).top;
+      }
+      const x = Math.min(deck.right - halfW, Math.max(deck.left + halfW, targetX));
+      const y = Math.min(low, Math.max(top, targetY));
+      const d = this.distance(x, y, targetX, targetY);
+      if (d < bestDist - cs) candidates.push({ d, goal: { rec, portal: link.portal, x, y: deck.top, offsetX: x - deck.left } });
+    }
+    candidates.sort((a, b) => a.d - b.d);
+    for (const c of candidates) {
+      const path = this._pathOntoPlatform(c.goal, startX, startY, null);
+      if (path) return path;
+    }
+    return null;
+  },
+
+  /** Whether this character stands on a platform's deck right now. */
+  _standingOnPlatform(rec) {
+    let deck, bb;
+    try {
+      deck = this._platformDeck(rec, rec.inst.getBoundingBox());
+      bb = this.instance.getBoundingBox();
+    } catch (e) { return false; }
+    const x = this.instance.x;
+    return !!this.platformBehavior && this.platformBehavior.isOnFloor &&
+      Math.abs(bb.bottom - deck.top) <= 4 && x >= deck.left && x <= deck.right;
+  },
+
+  /** The ride link a platform belongs to (its own or its chain's), with the
+   *  platform's place in the chain; null without one. */
+  _rideLinkOf(rec) {
+    const portals = this._peekMapStore(globalNavManager.sharedPortals);
+    const portal = portals ? portals.get(rec.ridePortalId || rec.chainPortalId) : null;
+    if (!portal || !portal.ride) return null;
+    const chain = portal.ride.chain || [portal.ride.platUid];
+    const idx = chain.indexOf(rec.uid);
+    return idx < 0 ? null : { portal, chain, idx };
+  },
+
+  /** Whether riding a link between two stops needs a hop that Walk Only
+   *  cannot make. Stops: 0 = ledge A, i + 1 = platform i of the chain, last
+   *  = ledge B; only the crossings between the two stops count. */
+  _planBlockedForWalkOnly(portal, fromStop, toStop) {
+    if (this.pathStrategy !== "walk_only") return false;
+    const r = portal.ride;
+    if (!r.hops) return !!r.needsHop;
+    for (let k = Math.min(fromStop, toStop); k < Math.max(fromStop, toStop); k++) {
+      if (r.hops[k]) return true;
+    }
+    return false;
+  },
+
+  /** Walking cost of a path, plus a rough cost per platform ridden. */
+  _platformPathCost(path, platforms) {
+    let cost = platforms * this.cellSize * 8;
+    for (let i = 1; i < path.length; i++) cost += this._stepCost(path[i - 1], path[i]);
+    return cost;
+  },
+
+  /** A path to a spot on a moving platform's deck: walk to a ledge it is
+   *  boarded from (whichever side is cheaper to reach; through the chain up
+   *  to it when it is part of one), then a ride step that stops at the spot.
+   *  Standing on that deck, or on another platform of the same link: a ride
+   *  step along the link to it. Null when it cannot be reached this way
+   *  (Walk Only and a crossing on the way that needs a hop, standing on a platform of
+   *  another link (see _pathFromPlatform), or no boarding ledge reachable). */
+  _pathOntoPlatform(goal, startX, startY, aboard) {
+    const link = this._rideLinkOf(goal.rec);
+    if (!link) return null;
+    const { portal, chain, idx } = link;
+    const offsetX = goal.offsetX;
+    if (aboard) {
+      const from = chain.indexOf(aboard.uid);
+      if (from < 0) return null; // on a platform of another link
+      if (this._planBlockedForWalkOnly(portal, from + 1, idx + 1)) return null;
+      const towardB = idx >= from;
+      const legs = towardB ? chain.slice(from, idx + 1) : chain.slice(idx, from + 1).reverse();
+      return [this._hereWaypoint(), this._rideStep(portal, goal.x, goal.y, { towardB, legs, offsetX })];
+    }
+    let best = null, bestCost = Infinity;
+    for (const towardB of [true, false]) {
+      // Boarded at ledge A when heading toward B, and the other way round
+      if (this._planBlockedForWalkOnly(portal, towardB ? 0 : chain.length + 1, idx + 1)) continue;
+      const path = this.findPath(startX, startY, towardB ? portal.entryX : portal.exitX, towardB ? portal.entryY : portal.exitY);
+      if (!path) continue;
+      const legs = towardB ? chain.slice(0, idx + 1) : chain.slice(idx).reverse();
+      const cost = this._platformPathCost(path, legs.length);
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = { path, step: this._rideStep(portal, goal.x, goal.y, { towardB, legs, offsetX }) };
+      }
+    }
+    if (!best) return null;
+    best.path.push(best.step);
+    this._log(`Target is on moving platform ${goal.rec.uid}: riding ${best.step.ridePlan.legs.length} platform(s) to it`);
+    return best.path;
+  },
+
+  /** A path for a character standing on a moving platform: ride it to the
+   *  ledge at one end of its link (whichever gives the cheaper way on to the
+   *  target), then the normal path from that ledge, or, when the target is
+   *  on another platform (goal), the path from that ledge onto it. nearest
+   *  (Find path in nearest mode): when the target cannot be reached from a
+   *  ledge, the closest point that can; the side ending closest to the
+   *  target wins. Null when neither ledge leads anywhere useful. */
+  _pathFromPlatform(aboard, targetX, targetY, goal, nearest) {
+    const link = this._rideLinkOf(aboard);
+    if (!link) return null;
+    const { portal, chain, idx } = link;
+    let best = null, bestCost = Infinity;
+    for (const towardB of [true, false]) {
+      if (this._planBlockedForWalkOnly(portal, idx + 1, towardB ? chain.length + 1 : 0)) continue;
+      const ex = towardB ? portal.exitX : portal.entryX, ey = towardB ? portal.exitY : portal.entryY;
+      let rest = goal ? this._pathOntoPlatform(goal, ex, ey, null) : this.findPath(ex, ey, targetX, targetY);
+      if (!rest && !goal && nearest) {
+        const closest = this._findNearestReachableNode(ex, ey, targetX, targetY);
+        if (closest) rest = this.findPath(ex, ey, closest.x, closest.y);
+      }
+      if (!rest) continue;
+      const legs = towardB ? chain.slice(idx) : chain.slice(0, idx + 1).reverse();
+      // Getting closer to the target matters most, then the effort
+      const end = rest[rest.length - 1];
+      const shortfall = goal ? 0 : this.distance(end.x, end.y, targetX, targetY);
+      const cost = shortfall * 10 + this._platformPathCost(rest, legs.length) + Math.abs(this.instance.x - ex);
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = [this._hereWaypoint(), this._rideStep(portal, ex, ey, { towardB, legs }), ...rest.slice(1)];
+      }
+    }
+    if (best) this._log(`Starting on moving platform ${aboard.uid}: riding it to a ledge first`);
+    return best;
+  },
 
   /** Starts riding: called by _executePortalBehavior for a "portal_ride" waypoint. */
   _startRide(waypoint) {
@@ -1195,12 +1753,24 @@ export default {
     const r = portal.ride;
     const tx = this.portalTraverseTargetX;
     const ty = this.portalTraverseTargetY;
-    const towardB =
-      Math.hypot(tx - portal.exitX, ty - portal.exitY) <= Math.hypot(tx - portal.entryX, ty - portal.entryY);
+    // A ride step with a plan (a path ending or starting on a deck) says
+    // which way to ride and which platforms; otherwise the side comes from
+    // the path's target and the whole link is ridden
+    const plan = waypoint.ridePlan || null;
+    const towardB = plan ? plan.towardB
+      : Math.hypot(tx - portal.exitX, ty - portal.exitY) <= Math.hypot(tx - portal.entryX, ty - portal.entryY);
+    // Platforms in riding order (one, or a chain)
+    const chain = r.chain || [r.platUid];
+    const legs = plan ? plan.legs.slice() : (towardB ? chain.slice() : chain.slice().reverse());
+    // Where it steps off at the end (a planned ride uses the link's ledge)
+    const exitX = plan ? (towardB ? portal.exitX : portal.entryX) : tx;
+    const exitY = plan ? (towardB ? portal.exitY : portal.entryY) : ty;
     this._ride = {
       waypoint,                 // the path step being ridden (marked done on arrival)
       portalId: portal.id,
-      platUid: r.platUid,
+      legs,
+      leg: 0,                   // index of the platform being ridden
+      platUid: legs[0],
       phase: "wait",
       t: 0,
       phaseT: 0,
@@ -1211,9 +1781,13 @@ export default {
       prevPlat: null,                                 // platform position last tick (speed)
       exitEnd: towardB ? r.endB : r.endA,
       exitGround: towardB ? r.groundB : r.groundA,
-      exitX: tx,
-      exitY: ty,
-      limit: Math.max(15, (r.cycle || 0) * 3 + 5),
+      exitX,
+      exitY,
+      exitNear: exitX,          // near edge of what to step onto (set every tick)
+      finalExitX: exitX,        // the exit ledge, after the last platform
+      finalExitGround: towardB ? r.groundB : r.groundA,
+      limit: Math.max(15, ((r.cycle || 0) * 3 + 5) * legs.length),
+      stay: plan && plan.offsetX !== undefined ? { offsetX: plan.offsetX } : null, // destination on the last deck
     };
     this.portalState = "riding";
   },
@@ -1231,10 +1805,6 @@ export default {
     else if (this.hasPath) this._rePath();
   },
 
-  /** Ride state machine, one step per tick while portalState is "riding":
-   *  wait (stand at the ledge until the platform arrives), board (step or hop
-   *  on, then move toward its middle), ride (stand still, Platform physics
-   *  carries the character), alight (step off at the far ledge). */
   /** Where the platform is heading, relative to the boarding ledge, measured
    *  from its movement since last tick (works for any movement: Sine waves,
    *  Tween, Move To, events). side: +1 when the platform lies right of the
@@ -1325,6 +1895,96 @@ export default {
     return true;
   },
 
+  /** Leaves a platform early when the exit (the exit ledge, or the next
+   *  platform of a chain) can be reached from the deck right now, instead of
+   *  waiting for the deck to line up with it:
+   *   - drop: the ledge is lower, and walking off the deck's edge falls far
+   *     enough sideways to land on it (not No Falling, within the drop limit
+   *     and Max Fall Distance);
+   *   - jump: the ledge is within jump reach at its height (not
+   *     Ground-Hugging; a jump landing lower obeys the drop limit too).
+   *  Never for Walk Only, and never onto a platform moving sideways (its
+   *  edge moves during the flight: riders walk across when the decks meet).
+   *  Sets ride.dismount (the alight phase then steers to
+   *  the ledge) and returns true when it leaves. */
+  _dismountEarly(ride, pbb, abb) {
+    const strategy = this.pathStrategy;
+    const pb = this.platformBehavior;
+    if (strategy === "walk_only" || !pb.isOnFloor || ride.exitMoving) return false;
+    const cs = this.cellSize;
+    const ax = this.instance.x;
+    const halfW = (abb.right - abb.left) / 2;
+    const s = ride.exitX >= ax ? 1 : -1;                 // direction of the exit
+    const ledgeNear = ride.exitNear;                     // the exit's edge facing us
+    const gap = s > 0 ? ledgeNear - pbb.right : pbb.left - ledgeNear;
+    const g = this.platformProps.gravity || 1500;
+    // Height of the exit below the deck (> 0: lower) when the character gets
+    // there: the next platform of a chain moves up or down during the fall or
+    // the jump (exitVy), so aim where it will be
+    const vy = ride.exitVy || 0;
+    const dropAt = (t) => ride.exitGround + this._deckShift(ride.exitRec, vy, t) - pbb.top;
+    let drop = dropAt(0);
+    if (Math.abs(drop) <= cs * 0.5 && gap <= 2) return false; // a plain step: alight walks it
+    const maxSpeed = this.platformProps.maxSpeed || 200;
+    const dropLimit = strategy === "no_drop" ? Math.max(0, this.maxTraversalDrop) : this.maxTraversalDrop;
+    if (drop > 0 && dropLimit >= 0 && drop > dropLimit) return false;
+    const dir = s > 0 ? "right" : "left";
+
+    if (drop > cs * 0.5 && vy !== 0) drop = dropAt(Math.sqrt((2 * drop) / g)); // where it is on landing
+    if (drop > cs * 0.5) {
+      if (drop > this.maxFallDistance) return false;
+      // Falling from the deck's edge: sideways drift while it falls
+      const drift = maxSpeed * Math.sqrt((2 * drop) / g) * 0.8;
+      if (gap + 4 - halfW > drift) return false;
+      ride.dismount = "drop";
+      pb.simulateControl(dir);
+      this._log("Ride: dropping off the platform to the exit (" + Math.round(drop) + "px down)");
+      return true;
+    }
+
+    if (strategy === "simplest") return false;
+    const height = this.platformProps.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
+    const v0 = Math.sqrt(2 * g * height);
+    const landTime = (r) => (v0 + Math.sqrt(Math.max(0, 2 * g * (height - r)))) / g;
+    let rise = -drop;                                    // > 0: the ledge is higher
+    if (vy !== 0 && rise <= height) rise = -dropAt(landTime(rise)); // where it is on landing
+    if (rise > height * 0.85) return false;
+    const tLand = landTime(rise);
+    const reach = maxSpeed * tLand * 0.8;                // standstill launch, as the graph assumes
+    const travel = (ledgeNear - ax) * s + 4;             // body centre onto the ledge
+    if (travel > reach) return false;
+    ride.dismount = "jump";
+    pb.simulateControl(dir);
+    pb.simulateControl("jump");
+    this._log("Ride: jumping off the platform to the exit (" + Math.round(Math.max(0, gap)) + "px across, " + Math.round(rise) + "px up)");
+    return true;
+  },
+
+  /** How far a platform moving up and down will have moved (px, + = down)
+   *  in t seconds, given its current vertical speed vy. Uses its swing (the
+   *  travel range and cycle it was measured or read with): a Sine speeds up
+   *  and slows down, so a straight-line guess drifts by tens of pixels over
+   *  a jump. Falls back to the straight line without a known swing. */
+  _deckShift(rec, vy, t) {
+    const env = rec && rec.env;
+    if (!env || !env.established || !(env.cycle > 0)) return vy * t;
+    const amp = (env.maxY.y - env.minY.y) / 2;
+    if (!(amp > 1) || amp < (env.maxX.x - env.minX.x) / 2) return vy * t; // not up and down
+    let y;
+    try { y = rec.inst.y; } catch (e) { return vy * t; }
+    const w = (2 * Math.PI) / env.cycle;
+    const off = Math.max(-amp, Math.min(amp, y - (env.minY.y + env.maxY.y) / 2));
+    // Phase from where it is and which way it is going (off = A sin p, vy = A w cos p)
+    const phase = Math.atan2(off / amp, vy / (amp * w));
+    return amp * Math.sin(phase + w * t) - off;
+  },
+
+  /** Ride state machine, one step per tick while portalState is "riding":
+   *  wait (stand at the ledge until the platform arrives), board (step or hop
+   *  on), ride (Platform physics carries the character; it waits at the
+   *  deck's exit-side edge), alight (step, drop or jump off). On a chain of
+   *  platforms, alighting onto the next platform starts riding it (the next
+   *  leg); the exit ledge follows the last one. */
   _updateRide(dt) {
     const ride = this._ride;
     const pb = this.platformBehavior;
@@ -1357,6 +2017,57 @@ export default {
       ride.phaseT = 0;
     };
     const walkToward = (x) => { pb.simulateControl(x < ax ? "left" : "right"); };
+    // Move to x on the deck, braking in time to stop there (the Platform
+    // behavior's own deceleration; letting go at an edge slid a running
+    // character off), and stepping back if it overshot
+    const holdAt = (x) => {
+      const d = x - ax;
+      const v = Math.abs(pb.vectorX || 0);
+      const stopDist = (v * v) / (2 * (this.platformProps.deceleration || 1500));
+      if (Math.abs(d) > stopDist + 2) pb.simulateControl(d > 0 ? "right" : "left");
+    };
+    // Whether a character can step from a surface at y `from` onto one at y
+    // `to` (y grows downward). Walk Only never jumps, so it only steps onto a
+    // surface that is level or a little lower (stepping up is a hop); others
+    // also hop up to half a tile.
+    const canHop = this.pathStrategy !== "walk_only";
+    const steppable = (from, to) => canHop
+      ? Math.abs(to - from) <= cs * 0.5
+      : to - from >= -1 && to - from <= cs * 0.5;
+
+    // What to step onto from this deck: the next platform of a chain, or the
+    // exit ledge after the last (ride.exitX = where to stand, exitNear = its
+    // near edge, exitGround = its surface)
+    const lastLeg = ride.leg >= ride.legs.length - 1;
+    let nextDeck = null;
+    if (lastLeg) {
+      ride.exitMoving = false;
+      ride.exitVy = 0;
+      ride.exitRec = null;
+      ride.exitX = ride.finalExitX;
+      ride.exitGround = ride.finalExitGround;
+      ride.exitNear = ride.exitX + (ride.exitX >= platCX ? -cs / 2 : cs / 2);
+    } else {
+      const nextUid = ride.legs[ride.leg + 1];
+      const next = this.instance.runtime.getInstanceByUid(nextUid);
+      if (!next) { this._abortRide("a platform of the chain was destroyed"); return; }
+      const nextRec = st ? st.recs.get(nextUid) : null;
+      ride.exitRec = nextRec;
+      nextDeck = this._platformDeck(nextRec, next.getBoundingBox());
+      const env = nextRec && nextRec.env;
+      // Its edge moves during a jump's flight: walk across when the decks meet
+      ride.exitMoving = !!env && env.maxX.x - env.minX.x > env.maxY.y - env.minY.y;
+      const toRight = (nextDeck.left + nextDeck.right) / 2 >= platCX;
+      ride.exitNear = toRight ? nextDeck.left : nextDeck.right;
+      // Vertical speed of the next deck (px/s, + = down), to aim at where it
+      // will be when a jump or drop lands
+      ride.exitVy = ride.prevExitTop !== undefined && dt > 0 ? (nextDeck.top - ride.prevExitTop) / dt : 0;
+      ride.prevExitTop = nextDeck.top;
+      ride.exitGround = nextDeck.top;
+      ride.exitX = ride.exitNear + (toRight ? 1 : -1) * (halfW + cs * 0.25);
+    }
+    const exitGap = ride.exitX >= platCX ? ride.exitNear - pbb.right : pbb.left - ride.exitNear;
+    const walkGap = halfW * 2 - 4; // widest gap the body can walk across
 
     // Platform motion: read once per tick (it measures speed from last tick)
     const m = ride.phase === "wait" || ride.phase === "board" ? this._ridePlatformMotion(ride, pbb, dt) : null;
@@ -1379,7 +2090,12 @@ export default {
       // falls through: start boarding this tick
       case "board": {
         if (onPlat) {
-          if (Math.abs(ax - platCX) <= Math.max(4, platW * 0.2)) setPhase("ride");
+          // Ride once the whole body is on the deck (a deck narrower than the
+          // body: once centred). The ride phase then moves to where it waits.
+          const onDeck = platW <= halfW * 2 + 2
+            ? Math.abs(ax - platCX) <= 4
+            : ax >= pbb.left + halfW && ax <= pbb.right - halfW;
+          if (onDeck) setPhase("ride");
           else walkToward(platCX);
           return;
         }
@@ -1398,14 +2114,21 @@ export default {
           // boarding whenever the platform stops a few pixels short).
           const gap = gapTo();
           if (gap > halfW && m.approaching) { this._anticipateBoarding(ride, m, abb); return; }
+          // Walk Only: stand until the deck is level or a little lower and
+          // close enough to walk onto (it never hops)
+          if (!canHop && (!steppable(feet, pbb.top) || gap > halfW)) return;
           walkToward(platCX);
           // Platform surface above our feet, or a wide gap it is not closing: hop on
-          if (pbb.top < feet - 4 || gap > halfW) pb.simulateControl("jump");
+          if (canHop && (pbb.top < feet - 4 || gap > halfW)) pb.simulateControl("jump");
         } else {
           walkToward(platCX); // steer in the air
           // A jump onto an approaching platform: hold for full height (Jump Sustain)
           if (ride.jumped && (pb.vectorY || 0) < 0) pb.simulateControl("jump");
-          if (feet > ride.boardGround + cs) this._abortRide("missed the platform");
+          // Missed: fell past the deck, or into the gap beside it (a deck
+          // moving down takes a moment to catch up with)
+          const overDeck = abb.right > pbb.left && abb.left < pbb.right;
+          const falling = (pb.vectorY || 0) > 0;
+          if (falling && (overDeck ? feet > pbb.top + cs * 0.5 : feet > ride.boardGround + cs)) this._abortRide("missed the platform");
         }
         return;
       }
@@ -1416,13 +2139,46 @@ export default {
           return;
         }
         ride.phaseT = 0;
-        if (Math.abs(ax - platCX) > platW * 0.3) walkToward(platCX); // stay near the middle
-        if (nearEnd(ride.exitEnd) && Math.abs(pbb.top - ride.exitGround) <= cs * 0.5) setPhase("alight");
+        if (ride.stay && lastLeg) {
+          // The destination is on this deck: walk to the spot (kept relative
+          // to the deck, so it moves with the platform) and arrive there
+          const spot = Math.min(pbb.right - halfW, Math.max(pbb.left + halfW, pbb.left + ride.stay.offsetX));
+          if (Math.abs(ax - spot) <= cs * 0.2 && Math.abs(pb.vectorX || 0) < 20) {
+            // The path ends where the character stands now
+            ride.waypoint.x = ax;
+            ride.waypoint.y = this.instance.y;
+            this._log("Ride: arrived at the destination on the platform");
+            this._ride = null;
+            this._completePortal();
+            return;
+          }
+          holdAt(spot);
+          return;
+        }
+        if (this._dismountEarly(ride, pbb, abb)) { setPhase("alight"); return; }
+        // Wait where the exit is quickest to reach: the exit-side edge of a
+        // deck clearly wider than the character, otherwise its middle
+        const wide = platW >= halfW * 4 + cs * 0.25;
+        const exitRight = ride.exitX >= platCX;
+        holdAt(wide ? (exitRight ? pbb.right - halfW - 2 : pbb.left + halfW + 2) : platCX);
+        const lined = steppable(pbb.top, ride.exitGround) && exitGap <= walkGap;
+        if (lined && (!lastLeg || nearEnd(ride.exitEnd))) setPhase("alight");
         return;
       }
       case "alight": {
         const overPlat = ax >= pbb.left && ax <= pbb.right && Math.abs(feet - pbb.top) <= 4;
-        if (onFloor && !overPlat && Math.abs(ax - ride.exitX) <= cs * 0.4) {
+        if (!lastLeg) {
+          // Standing on the next platform of the chain: ride it
+          if (onFloor && Math.abs(feet - nextDeck.top) <= 4 && ax >= nextDeck.left && ax <= nextDeck.right) {
+            ride.leg++;
+            ride.platUid = ride.legs[ride.leg];
+            ride.dismount = null;
+            ride.prevExitTop = undefined;
+            this._log(`Ride: onto platform ${ride.leg + 1} of ${ride.legs.length}`);
+            setPhase("ride");
+            return;
+          }
+        } else if (onFloor && !overPlat && Math.abs(ax - ride.exitX) <= cs * 0.4) {
           this._ride = null;
           // Runs a Find path deferred during the ride, and marks the ride step
           // of the path done (the arrival check alone misses it for characters
@@ -1430,15 +2186,28 @@ export default {
           this._completePortal();
           return;
         }
-        if (onPlat && !nearEnd(ride.exitEnd) && ride.phaseT > 0.1) {
+        if (lastLeg && onPlat && !ride.dismount && !nearEnd(ride.exitEnd) && ride.phaseT > 0.1) {
           // The platform left before we got off: ride the next pass
-          const ledgeGap = ride.exitX > ax ? (ride.exitX - cs / 2) - pbb.right : pbb.left - (ride.exitX + cs / 2);
-          if (ledgeGap > cs * 0.75) { setPhase("ride"); return; }
+          if (exitGap > cs * 0.75) { setPhase("ride"); return; }
         }
         const dir = ride.exitX < ax ? "left" : "right";
+        if (onPlat && !ride.dismount && (!steppable(pbb.top, ride.exitGround) || exitGap > walkGap)) {
+          // The deck is not lined up with the exit (a platform moving up and
+          // down passes it), or a gap too wide to walk is left: drop or jump
+          // off if that reaches it, otherwise wait at the deck's edge
+          if (this._dismountEarly(ride, pbb, abb)) return;
+          holdAt(dir === "right" ? pbb.right - halfW : pbb.left + halfW);
+          return;
+        }
+        // Jumping off: hold for full height (Jump Sustain)
+        if (ride.dismount === "jump" && !onFloor && (pb.vectorY || 0) < 0) pb.simulateControl("jump");
         if (Math.abs(ax - ride.exitX) > cs * 0.15) pb.simulateControl(dir);
-        if (onFloor && ride.exitGround < feet - 4 && pb.isByWall(dir)) pb.simulateControl("jump");
-        if (!onFloor && !overPlat && feet > ride.exitGround + cs) this._abortRide("missed the exit ledge");
+        if (canHop && onFloor && ride.exitGround < feet - 4 && pb.isByWall(dir)) pb.simulateControl("jump");
+        // A miss only while falling: a jump up to a higher exit starts with
+        // the feet below it (checking then cancelled every upward jump off)
+        if (!onFloor && !overPlat && (pb.vectorY || 0) > 0 && feet > ride.exitGround + cs) {
+          this._abortRide(lastLeg ? "missed the exit ledge" : "missed the next platform");
+        }
         return;
       }
     }

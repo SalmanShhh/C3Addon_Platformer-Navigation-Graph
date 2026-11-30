@@ -1722,7 +1722,7 @@ export default {
       if (node.isOnJumpThru) jumpThruCount++;
     }
 
-    console.log("=== Navigation Graph Stats ===");
+    console.log(`${this._logPrefix()} === Navigation Graph Stats ===`);
     console.log("Nodes:", graph.size);
     console.log("Connections:", totalConnections);
     console.log("Ledge nodes:", ledgeCount);

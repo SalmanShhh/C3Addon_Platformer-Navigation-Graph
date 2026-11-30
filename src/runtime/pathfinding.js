@@ -82,15 +82,10 @@ export default {
       this._log("Same floor, but a gap, wall or hazard is in the way: searching");
     }
 
-    // Log start/goal node connection summary
-    const _connSummary = (n) => {
-      const conns = [...n.connections, ...n.portalConnections];
-      const actions = {};
-      for (const c of conns) { actions[c.action] = (actions[c.action] || 0) + 1; }
-      return Object.entries(actions).map(([a,c]) => `${a}:${c}`).join(', ');
-    };
-    this._log(`Start node (${startNode.gx},${startNode.gy}): ${startNode.connections.length + startNode.portalConnections.length} connections [${_connSummary(startNode)}]`);
-    this._log(`Goal node (${goalNode.gx},${goalNode.gy}): ${goalNode.connections.length + goalNode.portalConnections.length} connections [${_connSummary(goalNode)}]`);
+    if (this.enableDebug) {
+      this._log(`Start node (${startNode.gx},${startNode.gy}): ${this._fmtConnections(startNode)}`);
+      this._log(`Goal node (${goalNode.gx},${goalNode.gy}): ${this._fmtConnections(goalNode)}`);
+    }
 
     // Try forward path (start → goal)
     this._lastAStarFailDetail = "";
@@ -120,14 +115,10 @@ export default {
     if (validForward && validReversed) {
       bestPath = this._combinePaths(validForward, validReversed);
     } else if (validForward) {
-      const _fmtPath = (p) => p.map((wp, i) => `${i}:(${wp.node ? wp.node.gx : '?'},${wp.node ? wp.node.gy : '?'})${wp.action}${wp.requiresDoubleJump ? '[dbl]' : ''}${wp.requiresMomentum ? '[mom]' : ''}`).join(' → ');
-      this._log(`Using forward path only (no valid reverse)`);
-      this._log(`  Path: ${_fmtPath(validForward)}`);
+      if (this.enableDebug) this._log(`Using forward path only (no valid reverse)\n  Path: ${this._fmtPath(validForward)}`);
       bestPath = validForward;
     } else if (validReversed) {
-      const _fmtPath = (p) => p.map((wp, i) => `${i}:(${wp.node ? wp.node.gx : '?'},${wp.node ? wp.node.gy : '?'})${wp.action}${wp.requiresDoubleJump ? '[dbl]' : ''}${wp.requiresMomentum ? '[mom]' : ''}`).join(' → ');
-      this._log(`Using reversed path only (no valid forward)`);
-      this._log(`  Path: ${_fmtPath(validReversed)}`);
+      if (this.enableDebug) this._log(`Using reversed path only (no valid forward)\n  Path: ${this._fmtPath(validReversed)}`);
       bestPath = validReversed;
     }
 
@@ -161,22 +152,30 @@ export default {
     return null;
   },
 
+  /** Gives a node fresh A* fields the first time a search touches it. Nodes
+   *  keep their fields from earlier searches; one whose searchId is not the
+   *  current search's counts as unvisited. This replaces wiping every node of
+   *  the graph before each search (two per Find path), so a search costs
+   *  what it explores, not the size of the map. */
+  _touchSearchNode(node, searchId) {
+    if (node.searchId === searchId) return;
+    node.searchId = searchId;
+    node.gScore = Infinity;
+    node.hScore = Infinity;
+    node.fScore = Infinity;
+    node.parent = null;
+    node.parentAction = null;
+    node.parentPortalId = null;
+    node.parentSpeed = null;
+    node.parentPeakHeight = 0;
+    node.parentRequiresDoubleJump = false;
+    node.parentRequiresMomentum = false;
+  },
+
   /** Runs A* search from startNode to goalNode; returns the reconstructed path or null if unreachable. */
   _runAStar(startNode, goalNode, isReverse) {
-    const graph = this._getNavigationGraph();
-    for (const [key, node] of graph) {
-      node.gScore = Infinity;
-      node.hScore = Infinity;
-      node.fScore = Infinity;
-      node.parent = null;
-      node.parentAction = null;
-      node.parentPortalId = null;
-      node.parentSpeed = null;
-      node.parentPeakHeight = 0;
-      node.parentRequiresDoubleJump = false;
-      node.parentRequiresMomentum = false;
-    }
-
+    const searchId = ++globalNavManager.searchCounter;
+    this._touchSearchNode(startNode, searchId);
     startNode.gScore = 0;
     startNode.hScore = this.distance(
       startNode.x,
@@ -192,8 +191,8 @@ export default {
 
     let nodesExplored = 0;
 
-    const agentHash = this.multiAgentAvoidance
-      ? globalNavManager.getAgentSpatialHash(this.navKey, this.cellSize, this.instance.runtime) : null;
+    const agentGrid = this.multiAgentAvoidance
+      ? globalNavManager.getAgentGrid(this.navKey, this.cellSize, this.instance.runtime) : null;
 
     while (openSet.size > 0) {
       if (nodesExplored >= this.maxSearchNodes) {
@@ -218,6 +217,7 @@ export default {
       for (const conn of allConnections) {
         const neighbor = conn.target;
         if (closedSet.has(neighbor)) continue;
+        this._touchSearchNode(neighbor, searchId);
 
         // Per-character traversal rules (double jump, descent limit, Walk
         // Only): shared with the Nearest fallback and reversed-path mapping.
@@ -226,9 +226,10 @@ export default {
         const hazardMultiplier = conn.ignoreHazards ? 1.0 : neighbor.hazardMultiplier || 1.0;
 
         let agentAvoidanceCost = 1.0;
-        if (agentHash) {
-          const nearby = agentHash.query(neighbor.x, neighbor.y, this.cellSize * 2);
+        if (agentGrid) {
+          const nearby = agentGrid.query(neighbor.x, neighbor.y, this.cellSize * 2);
           for (const agent of nearby) {
+            if (!agent.item.hasPath) continue; // only characters on the move
             const dist = this.distance(
               neighbor.x,
               neighbor.y,
@@ -413,6 +414,13 @@ export default {
     // hazards are not marked: characters time their crossing instead.
     if (to.isHazard && !from.isHazard) return false;
 
+    // A chain of moving platforms with a gap too wide to walk across needs
+    // a hop: not for Walk Only
+    if (conn.action === "portal_ride" && this.pathStrategy === "walk_only") {
+      const portal = this._getPortalsMap().get(conn.portalId);
+      if (portal && portal.ride && portal.ride.needsHop) return false;
+    }
+
     // Walk edges (slopes included) and portals are grounded: always legal
     // under the rules below, so restricted characters use ramps and lifts.
     const isGroundedEdge =
@@ -446,7 +454,7 @@ export default {
   },
 
   /** Flat per-connection cost, by strategy, added by the A* search and by
-   *  candidate selection (_strategyCost).
+   *  candidate selection (_stepCost).
    *  Shortest: a stop penalty on each jump — every landing costs real time
    *  (brake, re-center, re-launch), so one long jump beats a chain of short
    *  hops covering the same pixels. This is what makes "Shortest Distance"
@@ -484,7 +492,7 @@ export default {
    *  cost based on how FAR DOWN it goes. Per-pixel pricing alone makes one
    *  6-tile drop cost the same as three 2-tile drops, so Safest had no reason
    *  to step down via intermediate ledges. Used identically by the A* search
-   *  (_strategyEdgeFactor) and candidate selection (_strategyCost).
+   *  (_strategyEdgeFactor) and candidate selection (_stepCost).
    *  dropPx: vertical drop of the connection in pixels (<= 0 means not a drop). */
   _safestFallRiskMultiplier(dropPx) {
     if (dropPx <= 0) return 1.0;
@@ -519,7 +527,7 @@ export default {
         return 1.0;
       case "safest":
         // Rescale to the safest weights (jump 2.5, fall 1.5 per pixel),
-        // matching _strategyCost's candidate weighting. Falls additionally
+        // matching _stepCost's candidate weighting. Falls additionally
         // scale with drop height and jumps with jump length, so chained short
         // moves beat single long ones. Jump distance is recovered from the
         // baked cost (cost = distance × action constant).
@@ -547,19 +555,15 @@ export default {
     }
   },
 
-  /** Evaluates a path's cost using the active strategy, weighted like the
-   *  search: each step times the hazard cost where it lands, plus the
+  /** One path step's price under the active strategy, weighted like the
+   *  search: the step times the hazard cost where it lands, plus the
    *  strategy's flat per-action fee. Used to choose between the forward,
-   *  reverse and hybrid candidates, so it must count hazards too: otherwise
-   *  a candidate that walks through spikes wins on distance alone. */
-  _strategyCost(path) {
-    let cost = 0;
-    for (let i = 1; i < path.length; i++) {
-      const from = path[i - 1], to = path[i];
-      cost += this._strategyStepCost(from, to) * this._waypointHazardCost(to) +
-              this._strategyEdgePenalty(to.action);
-    }
-    return cost;
+   *  reverse and hybrid candidates (_combinePaths), so it must count hazards
+   *  too: otherwise a candidate that walks through spikes wins on distance
+   *  alone. */
+  _stepCost(from, to) {
+    return this._strategyStepCost(from, to) * this._waypointHazardCost(to) +
+      this._strategyEdgePenalty(to.action);
   },
 
   /** One path step's cost under the active strategy, before hazards and fees. */
@@ -596,76 +600,88 @@ export default {
     return wp.node.hazardMultiplier || 1;
   },
 
-  /** Selects the best path from forward, reversed, and hybrid combinations through common intermediate nodes. */
+  /** Debug text of a path: "0:(gx,gy)action → 1:..." (only built when
+   *  Enable Debug Logging is on). */
+  _fmtPath(path) {
+    return path.map((wp, i) =>
+      `${i}:(${wp.node ? wp.node.gx : "?"},${wp.node ? wp.node.gy : "?"})${wp.action}${wp.requiresDoubleJump ? "[dbl]" : ""}${wp.requiresMomentum ? "[mom]" : ""}`
+    ).join(" → ");
+  },
+
+  /** Debug text of a node's connections: "N connections [walk_left:1, jump:8]". */
+  _fmtConnections(node) {
+    const counts = {};
+    for (const c of node.connections) counts[c.action] = (counts[c.action] || 0) + 1;
+    for (const c of node.portalConnections) counts[c.action] = (counts[c.action] || 0) + 1;
+    const total = node.connections.length + node.portalConnections.length;
+    return `${total} connections [${Object.entries(counts).map(([a, n]) => `${a}:${n}`).join(", ")}]`;
+  },
+
+  /** Selects the cheapest of the forward path, the reversed path, and the
+   *  hybrids that follow one path up to a node both pass through and the
+   *  other from there. Priced with running totals (cost up to and after each
+   *  waypoint), so every hybrid costs a constant amount to price and only the
+   *  winner is built; copying and re-pricing every hybrid made this
+   *  O(length^2) per Find path. Same result as pricing each one in full: a
+   *  step's cost depends only on its two waypoints. */
   _combinePaths(forwardPath, reversedPath) {
-    const forwardCost = this._strategyCost(forwardPath);
-    const reverseCost = this._strategyCost(reversedPath);
+    const step = (from, to) => this._stepCost(from, to);
+    // pre[i]: cost from the start to waypoint i; post[i]: from waypoint i to the end
+    const totals = (path) => {
+      const n = path.length;
+      const pre = new Array(n).fill(0);
+      for (let i = 1; i < n; i++) pre[i] = pre[i - 1] + step(path[i - 1], path[i]);
+      const post = pre.map((c) => pre[n - 1] - c);
+      return { pre, post };
+    };
+    const F = totals(forwardPath), R = totals(reversedPath);
+    const forwardCost = F.pre[F.pre.length - 1], reverseCost = R.pre[R.pre.length - 1];
+    // Where a hybrid switches paths, the waypoint is relabelled with the move
+    // that actually reaches it from the other path's previous waypoint
+    const joined = (prev, wp) => {
+      const conn = this._findConnectionBetween(prev.node, wp.node, null, true);
+      return conn ? this._withConnection(wp, conn) : wp;
+    };
+    const firstIndex = (path) => {
+      const idx = new Map();
+      for (let i = 0; i < path.length; i++) if (!idx.has(path[i].node)) idx.set(path[i].node, i);
+      return idx;
+    };
+    const revIdx = firstIndex(reversedPath);
 
-    // Build node→index maps for each path
-    const forwardNodeIdx = new Map();
-    for (let i = 0; i < forwardPath.length; i++) {
-      const key = forwardPath[i].node;
-      if (!forwardNodeIdx.has(key)) forwardNodeIdx.set(key, i);
-    }
-    const reverseNodeIdx = new Map();
-    for (let i = 0; i < reversedPath.length; i++) {
-      const key = reversedPath[i].node;
-      if (!reverseNodeIdx.has(key)) reverseNodeIdx.set(key, i);
-    }
-
-    // Start with the pure paths as candidates
-    let bestPath = forwardCost <= reverseCost ? forwardPath : reversedPath;
     let bestCost = Math.min(forwardCost, reverseCost);
-
-    // Try hybrid paths through common intermediate nodes
-    for (const [node, fwdIdx] of forwardNodeIdx) {
-      if (!reverseNodeIdx.has(node)) continue;
-      const revIdx = reverseNodeIdx.get(node);
-
-      // Skip start/end nodes — no hybrid benefit
-      if (fwdIdx === 0 || revIdx === 0) continue;
-      if (fwdIdx === forwardPath.length - 1 || revIdx === reversedPath.length - 1) continue;
-
-      // Hybrid 1: forward first half + reverse second half
-      const hybrid1 = [
-        ...forwardPath.slice(0, fwdIdx),
-        ...reversedPath.slice(revIdx),
-      ];
-      // Fix merge point: the first waypoint of the second half carries the action
-      // from the reversed path's predecessor, not the forward path's. Look up the
-      // actual connection between the last first-half node and the merge point.
-      if (fwdIdx > 0 && hybrid1.length > fwdIdx) {
-        const conn = this._findConnectionBetween(hybrid1[fwdIdx - 1].node, hybrid1[fwdIdx].node, null, true);
-        if (conn) hybrid1[fwdIdx] = this._withConnection(hybrid1[fwdIdx], conn);
-      }
-      const cost1 = this._strategyCost(hybrid1);
-      if (cost1 < bestCost) {
-        bestCost = cost1;
-        bestPath = hybrid1;
-      }
-
-      // Hybrid 2: reverse first half + forward second half
-      const hybrid2 = [
-        ...reversedPath.slice(0, revIdx),
-        ...forwardPath.slice(fwdIdx),
-      ];
-      // Fix merge point action (same issue — forward path's action is for a different predecessor)
-      if (revIdx > 0 && hybrid2.length > revIdx) {
-        const conn = this._findConnectionBetween(hybrid2[revIdx - 1].node, hybrid2[revIdx].node, null, true);
-        if (conn) hybrid2[revIdx] = this._withConnection(hybrid2[revIdx], conn);
-      }
-      const cost2 = this._strategyCost(hybrid2);
-      if (cost2 < bestCost) {
-        bestCost = cost2;
-        bestPath = hybrid2;
-      }
+    let pick = null; // [hybrid kind, forward index, reversed index, joined waypoint]
+    for (const [node, fi] of firstIndex(forwardPath)) {
+      const ri = revIdx.get(node);
+      // Start and end nodes give no hybrid
+      if (ri === undefined || fi === 0 || ri === 0) continue;
+      if (fi === forwardPath.length - 1 || ri === reversedPath.length - 1) continue;
+      // Hybrid 1: forward up to the shared node, then the reversed path
+      const j1 = joined(forwardPath[fi - 1], reversedPath[ri]);
+      const c1 = F.pre[fi - 1] + step(forwardPath[fi - 1], j1) + R.post[ri];
+      if (c1 < bestCost) { bestCost = c1; pick = [1, fi, ri, j1]; }
+      // Hybrid 2: reversed up to the shared node, then the forward path
+      const j2 = joined(reversedPath[ri - 1], forwardPath[fi]);
+      const c2 = R.pre[ri - 1] + step(reversedPath[ri - 1], j2) + F.post[fi];
+      if (c2 < bestCost) { bestCost = c2; pick = [2, fi, ri, j2]; }
     }
 
-    const _fmtPath = (p) => p.map((wp, i) => `${i}:(${wp.node ? wp.node.gx : '?'},${wp.node ? wp.node.gy : '?'})${wp.action}${wp.requiresDoubleJump ? '[dbl]' : ''}${wp.requiresMomentum ? '[mom]' : ''}`).join(' → ');
-    this._log(`Combined path: cost=${Math.round(bestCost)} (fwd=${Math.round(forwardCost)}, rev=${Math.round(reverseCost)}, strategy=${this.pathStrategy})`);
-    this._log(`  Forward path:  ${_fmtPath(forwardPath)}`);
-    this._log(`  Reversed path: ${_fmtPath(reversedPath)}`);
-    this._log(`  Selected path: ${_fmtPath(bestPath)}`);
+    let bestPath;
+    if (!pick) {
+      bestPath = forwardCost <= reverseCost ? forwardPath : reversedPath;
+    } else {
+      const [kind, fi, ri, j] = pick;
+      bestPath = kind === 1
+        ? [...forwardPath.slice(0, fi), j, ...reversedPath.slice(ri + 1)]
+        : [...reversedPath.slice(0, ri), j, ...forwardPath.slice(fi + 1)];
+    }
+
+    if (this.enableDebug) {
+      this._log(`Combined path: cost=${Math.round(bestCost)} (fwd=${Math.round(forwardCost)}, rev=${Math.round(reverseCost)}, strategy=${this.pathStrategy})`);
+      this._log(`  Forward path:  ${this._fmtPath(forwardPath)}`);
+      this._log(`  Reversed path: ${this._fmtPath(reversedPath)}`);
+      this._log(`  Selected path: ${this._fmtPath(bestPath)}`);
+    }
     return bestPath;
   },
 
@@ -1204,11 +1220,20 @@ export default {
     this.pathTargetY = targetY;
     this.lastPathMode = mode || "reach";
 
-    if (correctToGround) {
+    // Moving decks have no graph nodes (movingPlatforms.js): a character
+    // standing on one starts by riding it to a ledge, and a target on (or
+    // just above) one is reached by riding it there. Ground correction would
+    // otherwise snap either point to fixed ground.
+    const aboard = this._platformUnderfoot();
+    if (correctToGround && !aboard) {
       const correctedStart = this._correctToGround(startX, startY);
-      const correctedTarget = this._correctToGround(targetX, targetY);
       startX = correctedStart.x;
       startY = correctedStart.y;
+    }
+    const platformGoal = this._platformGoalAt(targetX, targetY);
+    let path = platformGoal ? this._pathOntoPlatform(platformGoal, startX, startY, aboard) : null;
+    if (!path && correctToGround) {
+      const correctedTarget = this._correctToGround(targetX, targetY);
       targetX = correctedTarget.x;
       targetY = correctedTarget.y;
     }
@@ -1219,10 +1244,13 @@ export default {
     this.pathTargetGridX = correctedGrid.gx;
     this.pathTargetGridY = correctedGrid.gy;
 
-    let path = this.findPath(startX, startY, targetX, targetY);
+    if (!path && aboard) path = this._pathFromPlatform(aboard, targetX, targetY, platformGoal, this.lastPathMode === "nearest");
+    // From a moving deck there is no ground node to search from: the ride
+    // off it (with its own closest-point fallback) is the only way
+    if (!path && !aboard) path = this.findPath(startX, startY, targetX, targetY);
 
     // "nearest" mode: if normal pathfinding fails, path to the closest reachable node
-    if (!path && this.lastPathMode === "nearest") {
+    if (!path && !aboard && this.lastPathMode === "nearest") {
       const nearest = this._findNearestReachableNode(
         startX,
         startY,
@@ -1232,6 +1260,12 @@ export default {
       if (nearest) {
         path = this.findPath(startX, startY, nearest.x, nearest.y);
       }
+      // A reachable moving platform may get closer than any fixed ground
+      const groundDist = path
+        ? this.distance(path[path.length - 1].x, path[path.length - 1].y, this.pathTargetX, this.pathTargetY)
+        : Infinity;
+      const onDeck = this._pathToNearestDeck(startX, startY, this.pathTargetX, this.pathTargetY, groundDist);
+      if (onDeck) path = onDeck;
     }
 
     if (path) {

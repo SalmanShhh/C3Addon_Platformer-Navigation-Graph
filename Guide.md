@@ -38,6 +38,7 @@ Smart pathfinding for platformer games. Add this behavior to any character with 
 - **Tower defense and horde waves.** Fifty creeps sharing one navigation graph, with per-tick path budgeting so a full wave spawning at once does not drop frames.
 - **Bosses with special moves.** A boss that navigates normally, then uses the standalone jump-toward action for lunge attacks, independent of pathfinding.
 - **Elevators, doors, and ziplines.** Multi-floor levels where characters ride elevators, pass through doors with opening animations, and take ziplines as part of a normal calculated route.
+- **Moving platforms with no events.** Platforms on Sine, Tween, Move To or Timeline are ridden automatically: lifts, bobbing bridges, and chains of stepping stones. Characters can even path to a spot on a moving platform and stay aboard.
 
 ---
 
@@ -138,7 +139,7 @@ Event: On start of layout
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| **Enable Debug Logging** | Boolean | Off | Logs graph stats, path results, and movement decisions to the browser console (F12). Turn it on while developing or troubleshooting, and off again for release builds. |
+| **Enable Debug Logging** | Boolean | Off | Logs graph stats, path results, and movement decisions to the browser console (F12). Each line names the character that wrote it: object name, IID in brackets, and UID, for example [Enemy (3) #12]. Turn it on while developing or troubleshooting, and off again for release builds. |
 | **Tile Size** | Integer (0 to 128) | 32 | Grid resolution in pixels. Must match your tilemap's tile size exactly. Set to 0 to auto-detect it from the solid tilemap. |
 | **Max Search Nodes** | Integer (100 to 10000) | 2000 | How many graph nodes A* may visit before giving up. Raise for very large open levels; lower to cap worst-case path cost. |
 | **Max Fall Distance** | Integer | 0 | Maximum safe fall in pixels. 0 auto-detects from Platform physics. -1 means unlimited. A positive value is an explicit override. |
@@ -233,7 +234,15 @@ Moving platforms need no events. Give the platform the Solid or Jump-thru behavi
 
 Each of these refreshes only the cells that changed and the nearby part of the navigation graph, by itself, a few times per second at most, spread across frames. This works for maps built by Auto-Build, by Regenerate obstacle map, or by Build obstacle map from layout plus the Scan actions (rebuilt with the same object types you scanned). Custom and JSON-loaded maps are left alone.
 
-**Riding.** A platform that travels back and forth between two ledges gets a **ride link** automatically: right away if it moves with the Sine behavior (its range is read from Sine), otherwise once it has made one full trip. Characters path across it like any other route: they walk to the ledge, time their step so they reach the edge as the platform arrives (stopping at the edge if it is not there yet), let the Platform behavior carry them, and step off at the far ledge. The platform's surface is read from its collision shape, so a sprite with empty space above its deck is boarded at the deck, not the image's top edge. A character that can jump does not always wait: when a platform level with the ledge is within jump reach (still coming, already leaving, or paused at its far end) and a jump would land on its deck, it leaps on (Walk Only and Ground-Hugging always wait and walk on). The timing comes from the platform's observed movement, so Sine, Tween, Move To, Timeline and event-driven platforms all work; a platform that snaps between positions (square or sawtooth waves) is boarded only while it holds still. Lifts work the same way when the platform stops level with a ledge at each end. The link appears in the pathfinding cost as the ride time plus the average wait, so a character still walks around when that is quicker.
+**Riding.** A platform that travels back and forth between two ledges gets a **ride link** automatically: right away if it moves with the Sine behavior (its range is read from Sine), otherwise once it has made one full trip. Characters path across it like any other route, and the timing comes from the platform's observed movement, so Sine, Tween, Move To, Timeline and event-driven platforms all work. The link's cost is the ride time plus the average wait, so a character still walks around when that is quicker.
+
+- **Boarding.** Characters walk to the ledge and time their step to reach the edge as the platform arrives, stopping at the edge if it is not there yet. A character that can jump leaps on when the deck is within reach (still coming, already leaving, or paused at its far end); Walk Only and Ground-Hugging always wait and walk on. A platform that snaps between positions (square or sawtooth waves) is boarded only while it holds still.
+- **Riding and leaving.** On a deck wider than the character they wait at the edge facing their exit, then step off when the deck lines up with the exit ledge. Characters that are not Walk Only leave early when they can, dropping onto a lower exit or jumping to one within reach.
+- **Lifts and bobbing platforms.** Up and down works the same way. Lifts stop level with a ledge at each end; a platform that only lines up with ledges partway through its travel (a bridge bobbing through floor level, a lift passing floors) is boarded as it lines up, and riders wait at its edge until it lines up with the exit.
+- **Chains.** Several moving platforms in a row form one route from ledge to ledge (stepping stones over a pit, ferries meeting mid-air). Characters ride each in turn and cross to the next when their decks line up. Platforms moving up and down are chained as soon as they move; sideways ones once they have been seen to meet. Walk Only never crosses a gap too wide to walk, but still uses the parts of a chain it can walk onto.
+- **Platforms as destinations.** Find path to a point on (or just above) a platform's deck and the character rides there, walks to that spot (kept relative to the deck, so it moves with the platform), arrives (On arrived) and stays aboard. For a platform moving up and down, a click anywhere above it within its travel counts. When a target cannot be reached, the closest point can be on a platform the character can board. A character standing on a platform starts its next path from there, riding along the chain or off it to whichever ledge leads on.
+- **Too fast to ride.** A platform that accelerates downward faster than gravity, or lines up with a ledge too briefly to step on, is not ridden. It is treated as a moving obstacle instead (characters route around it, or wait and cross under it), and the debug log says why.
+- **Deck shape.** The platform's surface is read from its collision shape, so a sprite with empty space above its deck is boarded at the deck, not the image's top edge.
 
 Ride links are portals tagged `moving_platform`, so the portal events work with them:
 
@@ -2323,6 +2332,35 @@ Event: Every 0.5 seconds
 ```
 
 A moving Solid object that cannot be ridden gets an automatic danger area over the space it sweeps through. Routes through the corridor become expensive, so enemies take the walkway when there is one and only run the gauntlet when there is no other way. When they do, they wait beside each crusher and dash under it once it has risen far enough to let them through. Patrolling guards in the corridor turn before stepping under a crusher.
+
+
+### 50. Stepping stones over a pit
+
+**Scenario:** Two stone platforms bob up and down side by side over a spike pit; enemies should cross them like a player would.
+
+```
+// Stones: Sprites with Solid + Sine (Vertical), placed side by side between the ledges.
+// No navigation events for them.
+
+Event: Every 0.5 seconds
+  Action: Enemy -> PlatformerNavGraph -> Find path to object  Player
+```
+
+The stones are linked into one route from ledge to ledge as soon as they move. An enemy boards the first stone as it lines up with the ledge, waits at its far edge, crosses to the second stone when the two line up (or jumps across when it can), and steps off at the far ledge. A Walk Only character uses the route only if every gap between the stones is narrow enough to walk across; otherwise it still rides the first stone as far as it can go.
+
+### 51. Ferryman on a lift
+
+**Scenario:** A ferryman steps onto a moving lift when told to and rides it, then later walks off to meet the player.
+
+```
+Event: Keyboard -> On key pressed  Q
+  Action: Ferryman -> PlatformerNavGraph -> Find path to  Lift.X, Lift.BBoxTop
+
+Event: Keyboard -> On key pressed  E
+  Action: Ferryman -> PlatformerNavGraph -> Find path to object  Player
+```
+
+A target on (or just above) a moving platform's deck is a destination (once the lift has its ride link, which a Sine lift gets as soon as it moves): the ferryman boards the lift, walks to that spot and stays aboard, carried up and down. The next Find path starts from the lift, riding it to whichever floor leads to the player.
 
 ### Other game use cases
 

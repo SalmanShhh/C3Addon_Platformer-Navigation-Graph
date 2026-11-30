@@ -69,12 +69,12 @@ class SpatialHash {
   _key(x, y) {
     return ((x / this._cellSize) | 0) + "," + ((y / this._cellSize) | 0);
   }
-  insert(x, y) {
+  insert(x, y, item) {
     const key = this._key(x, y);
     if (!this._cells.has(key)) this._cells.set(key, []);
-    this._cells.get(key).push({ x, y });
+    this._cells.get(key).push({ x, y, item });
   }
-  /** Returns all stored positions in cells overlapping the given radius.
+  /** Returns all stored entries ({ x, y, item }) in cells overlapping the given radius.
    *  Coarse (cell-granular) — callers do their own exact distance check. */
   query(x, y, radius) {
     const results = [];
@@ -164,6 +164,9 @@ class NavigationManager {
     // changed since the last _updateHazardCosts). Applied lazily before the
     // next tick's path following or the next A* search.
     this.hazardCostsDirty = new Set(); // of navKey
+    // A* search counter: each search stamps the nodes it touches, so stale
+    // A* fields from earlier searches never need wiping (see _runAStar)
+    this.searchCounter = 0;
     // Maps where some nodes touch a standing hazard (node.isHazard), which no
     // character may enter: searches there treat targets past a hazard as
     // routinely unreachable (Nearest uses the legal-moves flood).
@@ -590,10 +593,13 @@ class NavigationManager {
     this.pathQueue = [];
   }
 
-  /** Builds a spatial hash of agent positions once per tick per nav key
-   *  (lazy, on first A* query; runtime.tickCount, see _syncPathBudget). Only
-   *  agents on the same map avoid each other. */
-  getAgentSpatialHash(navKey, cellSize, runtime) {
+  /** The map's characters in a spatial hash (entries { x, y, item } with
+   *  item = the behavior instance), built once per tick per nav key on first
+   *  use (runtime.tickCount, see _syncPathBudget). Every "who is near me"
+   *  question (crowd avoidance in A*, idle separation, patrols turning at
+   *  characters, NearbyAgentCount) queries it, so each character looks only
+   *  at its neighbours instead of every character on the map. */
+  getAgentGrid(navKey, cellSize, runtime) {
     const tick = runtime.tickCount;
     const cached = this._agentSpatialHashes.get(navKey);
     if (cached && cached.tick === tick) {
@@ -603,7 +609,7 @@ class NavigationManager {
     const subs = this.subscribers.get(navKey);
     if (subs) {
       for (const inst of subs) {
-        if (inst.hasPath) hash.insert(inst.instance.x, inst.instance.y);
+        if (inst.instance) hash.insert(inst.instance.x, inst.instance.y, inst);
       }
     }
     this._agentSpatialHashes.set(navKey, { hash, tick });
@@ -623,20 +629,6 @@ class NavigationManager {
     return this.sharedAgentParams.get(navKey) || null;
   }
 
-  /** Collects world positions of all other path-following instances on the
-   *  same nav key (for multi-agent avoidance). */
-  getOtherInstancePositions(navKey, excludeInstance) {
-    const positions = [];
-    const subs = this.subscribers.get(navKey);
-    if (subs) {
-      for (const inst of subs) {
-        if (inst !== excludeInstance && inst.hasPath) {
-          positions.push({ x: inst.instance.x, y: inst.instance.y });
-        }
-      }
-    }
-    return positions;
-  }
 }
 
 export const globalNavManager = new NavigationManager();

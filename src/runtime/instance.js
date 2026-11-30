@@ -1055,7 +1055,8 @@ export default function (parentClass) {
     }
 
     /** Logs a debug message to the console (only when the Enable Debug
-     *  Logging property is on).
+     *  Logging property is on), prefixed with the character's object name
+     *  and UID (_logPrefix).
      *
      *  Log lines worth looking for:
      *    "Obstacle map rebuilt (time-sliced)" / "Graph generated"
@@ -1084,22 +1085,44 @@ export default function (parentClass) {
      *  watcher cannot see (call Regenerate region over the area). */
     _log(...args) {
       if (this.enableDebug) {
-        console.log(`[${name}]`, ...args);
+        console.log(this._logPrefix(), ...args);
       }
     }
 
     /** Logs a warning to the console (only when debug mode is enabled). */
     _warn(...args) {
       if (this.enableDebug) {
-        console.warn(`[${name}]`, ...args);
+        console.warn(this._logPrefix(), ...args);
       }
     }
 
     /** Logs an error to the console (only when debug mode is enabled). */
     _error(...args) {
       if (this.enableDebug) {
-        console.error(`[${name}]`, ...args);
+        console.error(this._logPrefix(), ...args);
       }
+    }
+
+    /** "[Platformer Navigation Graph] [Enemy (3) #12]": which character wrote
+     *  the line (object name, IID in brackets, UID). Map-level work (scans,
+     *  builds, the moving platform watcher) is done by whichever character
+     *  ticks first, so its lines carry that character's name too. The IID
+     *  (its index among its object type's instances) shifts when instances
+     *  are created or destroyed, so it is looked up again each tick; only
+     *  ever while debug logging is on. */
+    _logPrefix() {
+      let tick = -1;
+      try { tick = this.instance.runtime.tickCount; } catch (e) {}
+      if (this._logLabel && this._logLabelTick === tick) return this._logLabel;
+      let who = "";
+      try {
+        const inst = this.instance;
+        const iid = inst.objectType.getAllInstances().indexOf(inst);
+        who = `${inst.objectType.name} (${iid}) #${inst.uid}`;
+      } catch (e) {}
+      this._logLabel = who ? `[${name}] [${who}]` : `[${name}]`;
+      this._logLabelTick = tick;
+      return this._logLabel;
     }
 
     /** Converts world pixel coordinates to grid cell coordinates. */

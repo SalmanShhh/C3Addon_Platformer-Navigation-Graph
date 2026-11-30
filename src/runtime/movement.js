@@ -1754,7 +1754,8 @@ export default {
     const cs = this.cellSize;
     const me = this.instance;
     let mb = null;
-    for (const other of subs) {
+    const grid = globalNavManager.getAgentGrid(this.navKey, cs, me.runtime);
+    for (const { item: other } of grid.query(me.x, me.y, cs * 4)) {
       if (other === this || !other.instance || !other._isNavActive()) continue;
       const o = other.instance;
       const dx = o.x - me.x;
@@ -1823,14 +1824,18 @@ export default {
 
     try {
       if (!this.platformBehavior.isOnFloor) return;
-      const subs = globalNavManager.subscribers.get(this._getNavKey());
+      const navKey = this._getNavKey();
+      const subs = globalNavManager.subscribers.get(navKey);
       if (!subs || subs.size < 2) return;
 
-      // Nearest same-map agent at roughly the same height.
+      // Nearest same-map agent at roughly the same height (neighbours only,
+      // from the map's per-tick character grid)
       const minDist = this.idleSeparation;
       let nearest = null;
       let nearestD = minDist;
-      for (const other of subs) {
+      const grid = globalNavManager.getAgentGrid(navKey, this.cellSize, this.instance.runtime);
+      const radius = Math.max(minDist, this.characterHeight);
+      for (const { item: other } of grid.query(this.instance.x, this.instance.y, radius)) {
         if (other === this || !other.instance) continue;
         if (Math.abs(other.instance.y - this.instance.y) > this.characterHeight) continue;
         const d = Math.abs(other.instance.x - this.instance.x);
@@ -1910,17 +1915,12 @@ export default {
   /** Returns the number of other pathfinding agents within 3 cells of this character. Returns 0 if avoidance is disabled. */
   aceGetNearbyAgentCount() {
     if (!this.multiAgentAvoidance) return 0;
-    const others = globalNavManager.getOtherInstancePositions(
-      this.navKey,
-      this
-    );
+    const range = this.cellSize * 3;
+    const grid = globalNavManager.getAgentGrid(this.navKey, this.cellSize, this.instance.runtime);
     let count = 0;
-    for (const agent of others) {
-      if (
-        this.distance(this.instance.x, this.instance.y, agent.x, agent.y) <
-        this.cellSize * 3
-      )
-        count++;
+    for (const agent of grid.query(this.instance.x, this.instance.y, range)) {
+      if (agent.item === this || !agent.item.hasPath) continue;
+      if (this.distance(this.instance.x, this.instance.y, agent.x, agent.y) < range) count++;
     }
     return count;
   },
