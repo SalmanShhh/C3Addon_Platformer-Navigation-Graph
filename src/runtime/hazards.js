@@ -367,6 +367,7 @@ export default {
     for (const node of graph.values()) {
       node.hazardMultiplier = 1.0;
       node.isHazard = false;
+      node.inMoverPath = false;
     }
     const r = Math.max(0, Math.floor(this.hazardRadius) || 0);
     const cs = this.cellSize;
@@ -384,15 +385,29 @@ export default {
       // footprint Walk Only keeps out of. Not danger areas over moving
       // obstacles or moving hazard objects: those are crossed with timing.
       if (h.moverUid == null && (h.trackedUid == null || h.exact)) this._markHazardFootprint(left, top, right, bottom);
+      // Danger areas over moving obstacles also mark the tiles whose middle
+      // they cover (inMoverPath): standing there is waiting to be hit, so the
+      // closest-point fallback never ends there. A rideable platform's area
+      // (noSpread) costs only those tiles, with no Hazard Radius spread.
+      const mover = h.moverUid != null && !circle;
+      const centreOnly = mover && !!h.noSpread;
+      const spread = centreOnly ? 0 : r;
       // Cells just off the grid have no nodes, but their spread can reach it
-      const gx1 = Math.max(this._toGX(left), -r), gx2 = Math.min(this._toGX(right - 0.001), this.gridWidth - 1 + r);
-      const gy1 = Math.max(this._toGY(top), -r), gy2 = Math.min(this._toGY(bottom - 0.001), this.gridHeight - 1 + r);
+      const gx1 = Math.max(this._toGX(left), -spread), gx2 = Math.min(this._toGX(right - 0.001), this.gridWidth - 1 + spread);
+      const gy1 = Math.max(this._toGY(top), -spread), gy2 = Math.min(this._toGY(bottom - 0.001), this.gridHeight - 1 + spread);
       for (let gy = gy1; gy <= gy2; gy++) {
         const ct = this._cellTop(gy);
+        const my = ct + cs / 2;
         for (let gx = gx1; gx <= gx2; gx++) {
           const cl = this._cellLeft(gx);
-          if (this._hazardTouchesCell(h, shape, cl, ct, cl + cs, ct + cs)) {
-            this._splatHazard(gx, gy, h.severity, r);
+          const mx = cl + cs / 2;
+          const inside = mover && mx >= left && mx <= right && my >= top && my <= bottom;
+          if (inside) {
+            const node = this.getNode(gx, gy);
+            if (node) node.inMoverPath = true;
+          }
+          if (centreOnly ? inside : this._hazardTouchesCell(h, shape, cl, ct, cl + cs, ct + cs)) {
+            this._splatHazard(gx, gy, h.severity, spread);
           }
         }
       }

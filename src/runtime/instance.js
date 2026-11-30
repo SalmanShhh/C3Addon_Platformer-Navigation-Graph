@@ -343,18 +343,9 @@ export default function (parentClass) {
             characterWidth: this.characterWidth,
             platformProps: { ...this.platformProps }
           });
-          // Late spawner joining an already-built graph: warn (debug, once)
-          // when this instance's jump physics differ substantially from the
-          // graph's build physics — it belongs on its own Map Tag.
-          const caps = globalNavManager.getGraphCapabilities(this.navKey);
-          if (caps && caps.maxJumpHeight > 0 && !this._physicsMismatchWarned) {
-            const dh = Math.abs(caps.maxJumpHeight - this.maxJumpHeight) / caps.maxJumpHeight;
-            const dd = Math.abs(caps.maxJumpDistance - this.maxJumpDistance) / Math.max(caps.maxJumpDistance, 1);
-            if (dh > 0.2 || dd > 0.2) {
-              this._physicsMismatchWarned = true;
-              this._warn(`Jump physics differ ~${Math.round(Math.max(dh, dd) * 100)}% from the physics this map's graph was built with — paths may include jumps this character can't make (or miss ones it could). Give different movement classes their own Map Tag.`);
-            }
-          }
+          // Late spawner joining an already-built graph: note how its
+          // physics compare with the graph's (debug, once)
+          this._notePhysicsMismatchOnce();
         }
       }
     }
@@ -517,9 +508,12 @@ export default function (parentClass) {
       } else if (this._patrolMemory && this._tickPatrolResume(dt)) {
         // Waiting to resume a patrol a Find path cancelled ("Resume after")
       } else {
-        // Idle separation: idle agents drift apart when overlapping (no-op
-        // unless Idle Separation > 0 and a same-map neighbor is too close).
-        this._applyIdleSeparation(dt);
+        // An idle character overhanging the space a moving obstacle sweeps
+        // (it stopped within arrival tolerance of a ledge flush with a moving
+        // platform) steps back onto its own ground first. Then idle
+        // separation: idle agents drift apart when overlapping (no-op unless
+        // Idle Separation > 0 and a same-map neighbor is too close).
+        if (!this._stepClearOfMovers(dt)) this._applyIdleSeparation(dt);
       }
       // Patrol walking speed (Set patrol setting "Speed")
       this._updatePatrolSpeed();
@@ -1214,7 +1208,31 @@ export default function (parentClass) {
         if (!params) return false; // Wait for a Platform agent to register
       }
 
-      if (globalNavManager.needsRegeneration(this.navKey)) return true;
+      if (globalNavManager.needsRegeneration(this.navKey, this.instance.runtime.tickCount)) return true;
+
+      // Check capability mismatch: a character that jumps higher or farther
+      // than the graph was built for is missing jumps it can make. Rebuild
+      // with it as the builder (_preferredBuilder); weaker characters check
+      // each jump against their own physics instead (_jumpFits).
+      if (this.platformBehavior) {
+        const caps = globalNavManager.getGraphCapabilities(this.navKey);
+        // Same ranking as _preferredBuilder, so the rebuild it asks for ends
+        // with a graph this check accepts (no rebuild loop)
+        // ... and only for a clearly stronger jumper (double jump, or more
+        // than 5% higher or farther): a full rebuild drops every cached jump
+        // check and claim, so waves of slightly randomised characters must
+        // not set off one each. A character a little stronger than the
+        // builder checks its jumps against its own physics like any other.
+        const builtRank = caps ? (caps.doubleJump ? 1e9 : 0) + (caps.maxJumpHeight || 0) * 1e4 + (caps.maxJumpDistance || 0) : 0;
+        const clearlyStronger = caps && (
+          (this.platformProps.isDoubleJumpEnabled && !caps.doubleJump) ||
+          this.maxJumpHeight > caps.maxJumpHeight * 1.05 ||
+          (this.maxJumpHeight >= caps.maxJumpHeight - 0.5 && this.maxJumpDistance > caps.maxJumpDistance * 1.05));
+        if (caps && caps.maxJumpHeight > 0 && clearlyStronger && this._jumpRank() > builtRank + 0.5) {
+          this._log("Shared graph was built for a weaker jumper: rebuilding for this character's jumps");
+          return true;
+        }
+      }
 
       // Check capability mismatch: if this instance has double jump but the
       // shared graph was built without it, the graph is missing double-jump

@@ -9,7 +9,7 @@ export default {
     let startGrid = this.worldToGrid(startX, startY);
     let goalGrid = this.worldToGrid(goalX, goalY);
 
-    this._log(`Finding path from (${startGrid.gx},${startGrid.gy}) to (${goalGrid.gx},${goalGrid.gy})`);
+    if (this.enableDebug) this._log(`Finding path from (${startGrid.gx},${startGrid.gy}) to (${goalGrid.gx},${goalGrid.gy})`);
 
     let startNode = this.getNode(startGrid.gx, startGrid.gy);
     let goalNode = this.getNode(goalGrid.gx, goalGrid.gy);
@@ -63,7 +63,7 @@ export default {
     if (this.crowdArrivals) {
       const spread = this._resolveUnclaimedGoal(goalNode);
       if (spread !== goalNode) {
-        this._log(`Crowd arrivals: goal (${goalNode.gx},${goalNode.gy}) is claimed — retargeting to (${spread.gx},${spread.gy})`);
+        if (this.enableDebug) this._log(`Crowd arrivals: goal (${goalNode.gx},${goalNode.gy}) is claimed — retargeting to (${spread.gx},${spread.gy})`);
         goalNode = spread;
         goalGrid = { gx: spread.gx, gy: spread.gy };
       }
@@ -73,7 +73,7 @@ export default {
     if (Math.abs(startGrid.gy - goalGrid.gy) <= 1) {
       if (this._isPlainWalk(startGrid.gy, startGrid.gx, goalGrid.gx)) {
         const action = goalGrid.gx > startGrid.gx ? "walk_right" : "walk_left";
-        this._log(`Early exit: direct walk ${action}`);
+        if (this.enableDebug) this._log(`Early exit: direct walk ${action}`);
         return [
           { x: startNode.x, y: startNode.y, node: startNode, action: "start", requiresDoubleJump: false, requiresMomentum: false, peakHeight: 0 },
           { x: goalNode.x, y: goalNode.y, node: goalNode, action, requiresDoubleJump: false, requiresMomentum: false, peakHeight: 0 }
@@ -105,10 +105,10 @@ export default {
     const validForward = this._validatePath(forwardPath);
     const validReversed = this._validatePath(reversedPath);
 
-    if (!validForward && forwardPath) this._log(`Forward path REJECTED by validation`);
-    if (!validReversed && reversedPath) this._log(`Reversed path REJECTED by validation`);
-    if (!validForward && !forwardPath) this._log(`Forward A* found no path: ${forwardFailDetail}`);
-    if (!validReversed && !reversePath) this._log(`Reverse A* found no path: ${reverseFailDetail}`);
+    if (this.enableDebug) if (!validForward && forwardPath) this._log(`Forward path REJECTED by validation`);
+    if (this.enableDebug) if (!validReversed && reversedPath) this._log(`Reversed path REJECTED by validation`);
+    if (this.enableDebug) if (!validForward && !forwardPath) this._log(`Forward A* found no path: ${forwardFailDetail}`);
+    if (this.enableDebug) if (!validReversed && !reversePath) this._log(`Reverse A* found no path: ${reverseFailDetail}`);
 
     // Combine forward and reverse paths for the best result
     let bestPath = null;
@@ -193,6 +193,16 @@ export default {
 
     const agentGrid = this.multiAgentAvoidance
       ? globalNavManager.getAgentGrid(this.navKey, this.cellSize, this.instance.runtime) : null;
+    const movers = globalNavManager.movers.get(this.navKey);
+    const flightZones = movers && movers.costZones && movers.costZones.length ? movers.costZones : null;
+    const flightCheck = !!flightZones;
+    // One box around every danger area: most airborne edges miss it and skip
+    // the per-area loop (_flightDangerFactor)
+    const flightUnion = flightZones ? this._zonesUnion(flightZones) : null;
+    // Per-search snapshots _isEdgeAllowed reads: expired avoided jumps
+    // pruned, and whether this character's jumps need checking
+    this._pruneAvoids();
+    this._jumpCheckNeeded();
 
     while (openSet.size > 0) {
       if (nodesExplored >= this.maxSearchNodes) {
@@ -209,12 +219,12 @@ export default {
 
       closedSet.add(current);
 
-      const allConnections = [
-        ...current.connections,
-        ...current.portalConnections,
-      ];
-
-      for (const conn of allConnections) {
+      // The node's walk / jump / fall connections, then its portals: two
+      // plain loops, so no array is built for each node the search expands
+      for (let li = 0; li < 2; li++) {
+      const list = li === 0 ? current.connections : current.portalConnections;
+      for (let ci = 0; ci < list.length; ci++) {
+        const conn = list[ci];
         const neighbor = conn.target;
         if (closedSet.has(neighbor)) continue;
         this._touchSearchNode(neighbor, searchId);
@@ -223,7 +233,14 @@ export default {
         // Only): shared with the Nearest fallback and reversed-path mapping.
         if (!this._isEdgeAllowed(conn, current, neighbor, isReverse)) continue;
 
-        const hazardMultiplier = conn.ignoreHazards ? 1.0 : neighbor.hazardMultiplier || 1.0;
+        let hazardMultiplier = conn.ignoreHazards ? 1.0 : neighbor.hazardMultiplier || 1.0;
+        // A jump or fall through a moving obstacle's sweep costs like
+        // walking through it (the landing tile alone may be clear)
+        if (flightCheck && conn.action !== "walk_left" && conn.action !== "walk_right" && !conn.portalId) {
+          const f = this._flightDangerFactor(current.x, current.y, neighbor.x, neighbor.y,
+            this._flightRise(conn.action, conn.peakHeight), flightZones, flightUnion);
+          if (f > hazardMultiplier) hazardMultiplier = f;
+        }
 
         let agentAvoidanceCost = 1.0;
         if (agentGrid) {
@@ -245,7 +262,7 @@ export default {
 
         const tentativeG =
           current.gScore +
-          conn.cost * hazardMultiplier * agentAvoidanceCost *
+          this._edgeBaseCost(conn, current, neighbor, isReverse) * hazardMultiplier * agentAvoidanceCost *
             this._strategyEdgeFactor(
               conn.action, conn.target.y - current.y, conn.cost, conn.requiresMomentum
             ) +
@@ -254,7 +271,7 @@ export default {
         if (tentativeG < neighbor.gScore) {
           // Diagnostic: log every update to the goal node
           if (neighbor === goalNode) {
-            this._log(`  A* goal update: from (${current.gx},${current.gy}) action=${conn.action} cost=${conn.cost.toFixed(1)} tentativeG=${tentativeG.toFixed(1)} (prev gScore=${neighbor.gScore === Infinity ? "Inf" : neighbor.gScore.toFixed(1)} action=${neighbor.parentAction || "none"})`);
+            if (this.enableDebug) this._log(`  A* goal update: from (${current.gx},${current.gy}) action=${conn.action} cost=${conn.cost.toFixed(1)} tentativeG=${tentativeG.toFixed(1)} (prev gScore=${neighbor.gScore === Infinity ? "Inf" : neighbor.gScore.toFixed(1)} action=${neighbor.parentAction || "none"})`);
           }
           neighbor.parent = current;
           neighbor.parentAction = conn.action;
@@ -278,6 +295,7 @@ export default {
             openSet.update(neighbor);
           }
         }
+      }
       }
     }
 
@@ -414,11 +432,33 @@ export default {
     // hazards are not marked: characters time their crossing instead.
     if (to.isHazard && !from.isHazard) return false;
 
-    // A chain of moving platforms with a gap too wide to walk across needs
-    // a hop: not for Walk Only
-    if (conn.action === "portal_ride" && this.pathStrategy === "walk_only") {
+    // Ride links: a chain of moving platforms with a gap too wide to walk
+    // across needs a hop (not for Walk Only). A jump-up entry (ride.jumpUp,
+    // movingPlatforms.js) is boarded with a jump this character must be able
+    // to make, and left with a drop of the same height (Walk Only, No
+    // Falling and the drop limit apply). Reverse searches walk the link
+    // backwards, so the real direction starts at "to".
+    if (conn.action === "portal_ride") {
       const portal = this._getPortalsMap().get(conn.portalId);
-      if (portal && portal.ride && portal.ride.needsHop) return false;
+      const r = portal && portal.ride;
+      if (r && r.needsHop && this.pathStrategy === "walk_only") return false;
+      // A jump-up boarding this character kept missing, kept off for a while
+      if (this._avoidPortals && this._portalAvoided(conn.portalId)) return false;
+      if (r && r.jumpUp) {
+        const start = isReverse ? to : from;
+        const boarding = Math.abs(start.x - portal.entryX) < 1 && Math.abs(start.y - portal.entryY) < 1;
+        if (boarding) {
+          if (!this._canJumpUp(r.jumpUp)) return false;
+        } else {
+          // Down it: board from the high ledge by dropping onto the deck and
+          // drop off at the floor. Only Shortest Distance boards by dropping
+          // (_canDropBoard); for others it would mean waiting for the deck to
+          // line up just to drop off it
+          if (this.pathStrategy !== "shortest") return false;
+          const limit = this.pathStrategy === "no_drop" ? Math.max(0, this.maxTraversalDrop) : this.maxTraversalDrop;
+          if (limit >= 0 && r.jumpUp > limit) return false;
+        }
+      }
     }
 
     // Walk edges (slopes included) and portals are grounded: always legal
@@ -431,6 +471,20 @@ export default {
 
     // Walk Only: no jumps and no falls in ANY direction.
     if (this.pathStrategy === "walk_only") return false;
+
+    // A jump or fall a moving obstacle kept blocking (flight timing,
+    // movingPlatforms.js): kept off for a while. Reverse searches walk the
+    // edge backwards, so the real jump is to -> from.
+    if (this._avoidFlights && (isReverse ? this._flightAvoided(to, from) : this._flightAvoided(from, to))) return false;
+
+    // A map shared by characters with different jumps is built for the most
+    // capable jumper: a character whose physics differ uses a jump only if
+    // it can make it itself. Reverse searches skip this (the edge they walk
+    // is not the jump the path will use); _reversePathDirection maps them
+    // through this check with the real forward jump.
+    if (!isReverse && (conn.action === "jump" || conn.action === "coyote_jump") &&
+        (this._jumpCheckTick !== undefined ? this._jumpCheckNeed : this._jumpCheckNeeded()) &&
+        !this._jumpFits(conn, from, to)) return false;
 
     // Descent limit: skip airborne edges whose NET drop exceeds the limit.
     // No Falling forces 0 (Set max traversal drop can raise it); the action
@@ -445,12 +499,153 @@ export default {
     return !(dropLimit >= 0 && forwardDrop > dropLimit);
   },
 
+  /** Set path strategy changed the strategy: a path already being followed
+   *  was planned under the old one, so plan it again (No Falling and Walk
+   *  Only must never carry out a jump or fall planned before the switch).
+   *  Uses the per-tick path budget like any Find path: a whole crowd
+   *  switched at once is queued, each character standing still until its
+   *  turn (pathPending), instead of searching all at once. During a ride the
+   *  request waits for the ride to end. Patrols plan each leg with the new
+   *  strategy themselves. */
+  _replanForStrategy() {
+    if (!this.hasPath || this._patrolActive) return;
+    if (this.enableDebug) this._log("Path strategy changed to " + this.pathStrategy + ": planning the current path again");
+    if (globalNavManager.takePathBudget(this.instance.runtime)) {
+      this.aceFindPath(this.pathTargetX, this.pathTargetY, true, this.lastPathMode, undefined, true);
+    } else {
+      globalNavManager.queuePathRequest(this, {
+        targetX: this.pathTargetX, targetY: this.pathTargetY, correctToGround: true, mode: this.lastPathMode, strict: undefined,
+      });
+    }
+  },
+
+  /** Whether this character's physics differ from the physics its map's
+   *  graph was built with, so jumps are checked per character (_jumpFits).
+   *  Cached until the graph is rebuilt or this character's jump changes:
+   *  a few property reads per call. */
+  _jumpCheckNeeded() {
+    // Called for every jump edge a search looks at: answer from a per-tick
+    // cache (a rebuild or a physics change takes effect the next tick)
+    const tick = this.instance.runtime.tickCount;
+    if (this._jumpCheckTick === tick) return this._jumpCheckNeed;
+    this._jumpCheckTick = tick;
+    this._jumpCheckNeed = this._jumpCheckNeededNow();
+    return this._jumpCheckNeed;
+  },
+
+  _jumpCheckNeededNow() {
+    const navKey = this.navKey;
+    const v = globalNavManager.graphVersion.get(navKey) || 0;
+    const c = this._jumpFitState;
+    if (c && c.v === v && c.h === this.maxJumpHeight && c.d === this.maxJumpDistance) return c.need;
+    const built = globalNavManager.graphBuildParams.get(navKey);
+    const need = !!built && !!this.platformBehavior && !this._physicsMatch(built);
+    this._jumpFitState = { v, h: this.maxJumpHeight, d: this.maxJumpDistance, need };
+    // This character's kind (its physics rounded, so near-identical
+    // characters share results): a small id per map, one bit on each jump
+    this._jumpFitKey = this._jumpClassKey();
+    const id = globalNavManager.jumpClassId(navKey, this._jumpFitKey);
+    this._jumpClassBit = id < 31 ? 1 << id : 0;
+    return need;
+  },
+
+  /** The physics that decide whether a jump can be made, rounded so that
+   *  characters with nearly the same settings count as one kind (their jump
+   *  checks are shared). */
+  _jumpClassKey() {
+    const p = this.platformProps || {};
+    const r = (v, q) => Math.round((v || 0) / q);
+    return [
+      r(this.maxJumpHeight, 2), r(this.maxJumpDistance, 4), r(this.singleJumpHeight, 2), r(this.singleJumpDistance, 4),
+      r(p.gravity, 10), r(p.maxSpeed, 5), r(p.acceleration, 50), r(p.deceleration, 50),
+      r(this.characterWidth, 2), r(this.characterHeight, 2), r((this.coyoteTime || 0) * 100, 1),
+      p.isDoubleJumpEnabled ? 1 : 0, (p.jumpSustain || 0) > 0 ? 1 : 0,
+    ].join(",");
+  },
+
+  /** Whether this character can make a jump edge of the shared graph with
+   *  its own physics: the same flight simulation the graph build runs
+   *  (_canJump / _canDoubleJump), with this character's jump, gravity,
+   *  speed and size. Each result is cached on the edge per physics, so every
+   *  kind of character checks each jump once; a rebuild or patch makes new
+   *  edges, which drops the cache. */
+  _jumpFits(conn, from, to) {
+    // One bit per kind of character on the edge: known, and can make it.
+    // Most are filled during the graph build (graphBuild.js jump fit phase);
+    // a kind that arrives later checks each jump the first time it meets it.
+    const bit = this._jumpClassBit;
+    if (bit) {
+      if (conn.fitKnown & bit) return (conn.fitOk & bit) !== 0;
+      const ok = this._simulateJumpFit(conn, from, to);
+      conn.fitKnown |= bit;
+      if (ok) conn.fitOk |= bit;
+      return ok;
+    }
+    // More than 31 kinds of character on one map: a per-edge map
+    let fits = conn.fits;
+    if (!fits) fits = conn.fits = new Map();
+    let ok = fits.get(this._jumpFitKey);
+    if (ok === undefined) { ok = this._simulateJumpFit(conn, from, to); fits.set(this._jumpFitKey, ok); }
+    return ok;
+  },
+
+  /** Runs the graph build's own flight check for one jump edge with this
+   *  character's physics (see _jumpFits). */
+  _simulateJumpFit(conn, from, to) {
+    let ok;
+    const cs = this.cellSize;
+    const p = this.platformProps || {};
+    if (conn.action === "coyote_jump") {
+      const g = p.gravity || 1500;
+      const t = this.coyoteTime || 0;
+      ok = from.y + 0.5 * g * t * t - to.y <= this.maxJumpHeight &&
+        Math.abs(to.gx - from.gx) <= Math.ceil(this.maxJumpDistance / cs);
+    } else if (conn.requiresDoubleJump) {
+      ok = !!p.isDoubleJumpEnabled && this._canDoubleJump(from, to) > 0;
+    } else {
+      const h = p.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
+      const d = p.isDoubleJumpEnabled ? this.singleJumpDistance : this.maxJumpDistance;
+      // The same downward cap as the build (longer drops are falls)
+      if (to.gy - from.gy > Math.ceil(h / cs) + 2) ok = false;
+      else if (conn.requiresMomentum) ok = this._canJump(from, to, h, d * 1.45, true) > 0;
+      else ok = Math.abs(to.gx - from.gx) <= Math.ceil(d / cs) && this._canJump(from, to, h, d) > 0;
+    }
+    return ok;
+  },
+
   /** True when rules remove edges from the search (Walk Only, No Falling, a
-   *  drop limit, or standing hazards on the map), so off-limits targets are
+   *  drop limit, standing hazards on the map, or jumps checked against
+   *  physics weaker than the graph's), so off-limits targets are
    *  routine. */
   _isTraversalRestricted() {
-    return this.pathStrategy === "walk_only" || this.pathStrategy === "no_drop" ||
+    return this.pathStrategy === "walk_only" || this.pathStrategy === "no_drop" || this._jumpCheckNeeded() ||
       this.maxTraversalDrop >= 0 || globalNavManager.hazardBlockedMaps.has(this.navKey);
+  },
+
+  /** A connection's cost before strategy factors: its graph cost, except
+   *  that Shortest Distance going DOWN a ride link boards by dropping onto
+   *  the deck (no wait for it to line up) and drops off it, so the trip costs
+   *  its distance, like a fall. */
+  _edgeBaseCost(conn, from, to, isReverse) {
+    if (conn.action !== "portal_ride") return conn.cost;
+    const strategy = this.pathStrategy;
+    const a = isReverse ? to : from, b = isReverse ? from : to;
+    if (strategy === "shortest") {
+      if (b.y - a.y <= this.cellSize) return conn.cost;
+      return Math.min(conn.cost, this.distance(a.x, a.y, b.x, b.y));
+    }
+    // Boarding by jumping up onto a moving deck depends on timing (a miss
+    // drops the character back): the careful strategies keep it as a last
+    // resort, behind any route that walks, rides level or jumps between
+    // fixed ledges
+    if (strategy === "safest" || strategy === "simplest") {
+      const portal = this._getPortalsMap().get(conn.portalId);
+      const r = portal && portal.ride;
+      if (r && r.jumpUp && Math.abs(a.x - portal.entryX) < 1 && Math.abs(a.y - portal.entryY) < 1) {
+        return conn.cost * 20 + this.cellSize * 100;
+      }
+    }
+    return conn.cost;
   },
 
   /** Flat per-connection cost, by strategy, added by the A* search and by
@@ -543,11 +738,15 @@ export default {
       case "simplest":
         // Ground-Hugging: walking is the baseline, airborne pixels are
         // expensive (jumps 4x, falls 2x per pixel; flat fees come from
-        // _strategyEdgePenalty). The AI walks long detours before it jumps,
-        // but still jumps when the map leaves no walking route.
-        if (action === "jump") return 4 / this.JUMP_COST;
-        if (action === "coyote_jump") return 4 / this.COYOTE_JUMP_COST;
-        if (action.includes("fall")) return 2 / this.FALL_COST;
+        // _strategyEdgePenalty), and like Safest Route each one costs more
+        // the longer it is: a long leap or a big drop must save a lot of
+        // walking (or riding) to be worth it. The AI walks long detours
+        // before it jumps, but still jumps when the map leaves no other way.
+        if (action === "jump")
+          return (4 / this.JUMP_COST) * this._safestJumpRiskMultiplier((rawCost || 0) / this.JUMP_COST);
+        if (action === "coyote_jump")
+          return (4 / this.COYOTE_JUMP_COST) * this._safestJumpRiskMultiplier((rawCost || 0) / this.COYOTE_JUMP_COST);
+        if (action.includes("fall")) return (2 / this.FALL_COST) * this._safestFallRiskMultiplier(dropPx || 0);
         return 1.0;
       default:
         // balanced uses the baked costs as-is.
@@ -562,8 +761,12 @@ export default {
    *  too: otherwise a candidate that walks through spikes wins on distance
    *  alone. */
   _stepCost(from, to) {
-    return this._strategyStepCost(from, to) * this._waypointHazardCost(to) +
-      this._strategyEdgePenalty(to.action);
+    let hazard = this._waypointHazardCost(to);
+    if (to.action !== "walk_left" && to.action !== "walk_right" && !to.action.startsWith("portal") && to.action !== "start") {
+      const f = this._flightDangerFactor(from.x, from.y, to.x, to.y, this._flightRise(to.action, to.peakHeight));
+      if (f > hazard) hazard = f;
+    }
+    return this._strategyStepCost(from, to) * hazard + this._strategyEdgePenalty(to.action);
   },
 
   /** One path step's cost under the active strategy, before hazards and fees. */
@@ -579,9 +782,10 @@ export default {
         if (fall) return dist * 1.5 * this._safestFallRiskMultiplier(to.y - from.y);
         return dist;
       case "simplest":
-        // Ground-Hugging: walk 1x, jump 4x, fall 2x (plus flat fees)
-        if (jump) return dist * 4;
-        if (fall) return dist * 2;
+        // Ground-Hugging: walk 1x, jump 4x, fall 2x, growing with length
+        // like Safest Route (plus flat fees)
+        if (jump) return dist * 4 * this._safestJumpRiskMultiplier(dist);
+        if (fall) return dist * 2 * this._safestFallRiskMultiplier(to.y - from.y);
         return dist;
       default:
         // balanced, and the edge-filter strategies (No Falling, Walk Only)
@@ -807,6 +1011,7 @@ export default {
         startNode,
         (conn, from, to) => this._isEdgeAllowed(conn, from, to, false),
         (node) => {
+          if (node.inMoverPath) return false; // under a moving obstacle (see below)
           const d = this.distance(node.x, node.y, goalX, goalY);
           if (d < bestDist) {
             best = node;
@@ -828,7 +1033,9 @@ export default {
         for (let dy = -r; dy <= r; dy++) {
           if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
           const node = this.getNode(goalGrid.gx + dx, goalGrid.gy + dy);
-          if (!node) continue;
+          // Never under a moving obstacle (a crusher, or a platform coming
+          // down onto the floor): standing there is waiting to be hit
+          if (!node || node.inMoverPath) continue;
 
           const dist = this.distance(node.x, node.y, goalX, goalY);
           if (dist < bestDist) {
@@ -846,10 +1053,15 @@ export default {
     return bestNode;
   },
 
-  /** Snaps a world position downward to the nearest walkable ground node (used for path target correction). */
-  _correctToGround(x, y) {
+  /** Snaps a world position to the nearest walkable ground node (used for
+   *  path target correction). avoidMovers: skip tiles under a moving
+   *  obstacle's sweep (inMoverPath) when any other tile is in range; used
+   *  for a target on a moving platform that cannot be reached, so the
+   *  character does not wait on the floor under it. */
+  _correctToGround(x, y, avoidMovers) {
     const grid = this.worldToGrid(x, y);
     const searchRadius = 10;
+    let fallback = null;
 
     for (let r = 0; r <= searchRadius; r++) {
       for (let dy = -r; dy <= r; dy++) {
@@ -857,11 +1069,13 @@ export default {
           if (Math.abs(dx) + Math.abs(dy) !== r) continue;
           const node = this.getNode(grid.gx + dx, grid.gy + dy);
           if (node) {
+            if (avoidMovers && node.inMoverPath) { if (!fallback) fallback = node; continue; }
             return { x: node.x, y: node.y };
           }
         }
       }
     }
+    if (fallback) return { x: fallback.x, y: fallback.y };
 
     this._warn(`No ground node found within ${searchRadius} tiles of (${Math.round(x)}, ${Math.round(y)})`);
     return { x, y };
@@ -1017,6 +1231,10 @@ export default {
    *  caps how many nodes are visited. Returns the visited Set. The single
    *  flood used by platform queries and the restricted Nearest fallback. */
   _floodGraph(startNode, canTraverse, visit, maxNodes) {
+    // The same per-search snapshots as _runAStar (canTraverse is usually
+    // _isEdgeAllowed)
+    this._pruneAvoids();
+    this._jumpCheckNeeded();
     const visited = new Set([startNode]);
     const queue = [startNode];
     const cap = maxNodes > 0 ? maxNodes : Infinity;
@@ -1233,7 +1451,7 @@ export default {
     const platformGoal = this._platformGoalAt(targetX, targetY);
     let path = platformGoal ? this._pathOntoPlatform(platformGoal, startX, startY, aboard) : null;
     if (!path && correctToGround) {
-      const correctedTarget = this._correctToGround(targetX, targetY);
+      const correctedTarget = this._correctToGround(targetX, targetY, !!platformGoal);
       targetX = correctedTarget.x;
       targetY = correctedTarget.y;
     }
@@ -1281,6 +1499,7 @@ export default {
       this.coyoteJumpPending = false;
       this.departureCommitted = false;
       this._wpWasAirborne = false;
+      this._flightWait = 0;
       this._arcTraceState = 0;
       this._momentumArmed = false;
 
@@ -1391,6 +1610,13 @@ export default {
   // PATH DATA - Current Path Expressions
   // ============================================================================
 
+  /** The waypoint at index (valid index assumed), with a step that ends on a
+   *  moving platform's deck moved to where the character will stand on it
+   *  now (_refreshDeckStep), so expressions follow the platform. */
+  _waypointAt(index) {
+    return this._refreshDeckStep(this.currentPath[index]);
+  },
+
   /** Returns the total number of waypoints in the current active path. Returns 0 if no path exists. */
   aceGetWaypointCount() {
     return this.currentPath.length;
@@ -1404,25 +1630,25 @@ export default {
   /** Returns the world X position of the current waypoint. Returns 0 if no path or waypoint is invalid. */
   aceGetCurrentWaypointX() {
     if (!this.hasPath || this.currentWaypoint >= this.currentPath.length) return 0;
-    return this.currentPath[this.currentWaypoint].x;
+    return this._waypointAt(this.currentWaypoint).x;
   },
 
   /** Returns the world Y position of the current waypoint. Returns 0 if no path or waypoint is invalid. */
   aceGetCurrentWaypointY() {
     if (!this.hasPath || this.currentWaypoint >= this.currentPath.length) return 0;
-    return this.currentPath[this.currentWaypoint].y;
+    return this._waypointAt(this.currentWaypoint).y;
   },
 
   /** Returns the world X position of the waypoint at the given index. */
   aceGetWaypointX(index) {
     if (!this.currentPath || index < 0 || index >= this.currentPath.length) return 0;
-    return this.currentPath[index].x;
+    return this._waypointAt(index).x;
   },
 
   /** Returns the world Y position of the waypoint at the given index. */
   aceGetWaypointY(index) {
     if (!this.currentPath || index < 0 || index >= this.currentPath.length) return 0;
-    return this.currentPath[index].y;
+    return this._waypointAt(index).y;
   },
 
   /** Returns the grid X coordinate of the waypoint at the given index. */
@@ -1462,7 +1688,7 @@ export default {
   aceGetAngleToWaypoint() {
     if (!this.hasPath || this.currentWaypoint >= this.currentPath.length)
       return 0;
-    const wp = this.currentPath[this.currentWaypoint];
+    const wp = this._waypointAt(this.currentWaypoint);
     return (
       (Math.atan2(wp.y - this.instance.y, wp.x - this.instance.x) * 180) /
       Math.PI
@@ -1473,7 +1699,7 @@ export default {
   aceGetDistanceToWaypoint() {
     if (!this.hasPath || this.currentWaypoint >= this.currentPath.length)
       return 0;
-    const wp = this.currentPath[this.currentWaypoint];
+    const wp = this._waypointAt(this.currentWaypoint);
     return this.distance(this.instance.x, this.instance.y, wp.x, wp.y);
   },
 
@@ -1482,13 +1708,13 @@ export default {
    *  mode can differ from the requested target). 0 if no path calculated. */
   aceGetPathEndX() {
     const path = this.currentPath;
-    return path.length > 0 ? path[path.length - 1].x : 0;
+    return path.length > 0 ? this._waypointAt(path.length - 1).x : 0;
   },
 
   /** Returns the world Y of the calculated path's final position. See aceGetPathEndX. */
   aceGetPathEndY() {
     const path = this.currentPath;
-    return path.length > 0 ? path[path.length - 1].y : 0;
+    return path.length > 0 ? this._waypointAt(path.length - 1).y : 0;
   },
 
   /** Returns the world X of the requested path target (as passed to Find path). */

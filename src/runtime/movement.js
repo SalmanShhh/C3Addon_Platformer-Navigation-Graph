@@ -481,6 +481,13 @@ export default {
       return;
     }
 
+    // About to jump or drop through the space a moving obstacle sweeps:
+    // wait on the ground until it will stay out of the flight's way
+    // (movingPlatforms.js, flight timing)
+    if ((action === "jump" || action === "coyote_jump" || action === "fall" ||
+         action === "fall_left" || action === "fall_right") &&
+        this._waitForFlightWindow(waypoint, targetX, targetY)) return;
+
     if (action === "jump") {
       this._handleJumpAction(targetX, targetY, waypoint);
       return;

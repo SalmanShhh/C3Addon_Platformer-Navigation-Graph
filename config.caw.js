@@ -142,7 +142,7 @@ export const properties = [
     type: PROPERTY_TYPE.COMBO,
     id: "path_strategy",
     name: "Path Strategy",
-    desc: "How the character chooses between routes. Balanced: weighs distance and difficulty. Shortest Distance: the shortest route. Safest Route: short hops over long leaps. Ground-Hugging: walks whenever it can. No Falling: never drops down. Walk Only: never leaves its platform.",
+    desc: "How the character chooses between routes. Balanced: weighs distance and difficulty. Shortest Distance: the fastest route, taking risks. Safest Route: short hops over long leaps, no timed jumps onto moving platforms. Ground-Hugging: walks and rides wherever it can; long jumps and drops cost the most. No Falling: never drops down. Walk Only: never jumps or falls (walks, rides, slopes and portals only).",
     options: {
       initialValue: "balanced",
       items: [
@@ -154,7 +154,7 @@ export const properties = [
         { simplest: "Ground-Hugging (patrols, predictable AI)" },
         // Appended 0.9.0.0 (appending is index-safe; never reorder).
         { no_drop: "No Falling (heavy units, fall damage)" },
-        { walk_only: "Walk Only (never leaves its platform)" }
+        { walk_only: "Walk Only (never jumps or falls)" }
       ]
     }
   },

@@ -1,9 +1,9 @@
 <img src="./src/icon.svg" width="100" /><br>
 # Platformer Navigation Graph
 <i>Smart pathfinding for platformer games: characters jump gaps, drop between platforms, climb slopes, and take momentum leaps to reach their target. Add it next to the built-in Platform behavior and it works with zero setup events. Includes portals (doors, elevators, ziplines), hazard avoidance, path strategy presets, and crowd handling so groups surround a target instead of stacking.</i> <br>
-### Version 1.1.0.0
+### Version 1.1.1.0
 
-[<img src="https://placehold.co/200x50/4493f8/FFF?text=Download&font=montserrat" width="200"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/releases/download/salmanshh_platformer_navigationgraph-1.1.0.0.c3addon/salmanshh_platformer_navigationgraph-1.1.0.0.c3addon)
+[<img src="https://placehold.co/200x50/4493f8/FFF?text=Download&font=montserrat" width="200"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/releases/download/salmanshh_platformer_navigationgraph-1.1.1.0.c3addon/salmanshh_platformer_navigationgraph-1.1.1.0.c3addon)
 <br>
 <sub> [See all releases](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/releases) </sub> <br>
 
@@ -49,7 +49,7 @@ npm run dev
 | Max Search Nodes | The most graph nodes a path search may visit before giving up. Higher finds longer paths but costs more. | integer |
 | Max Fall Distance | The longest fall allowed, in pixels. 0 = from the Platform behavior, -1 = unlimited. | integer |
 | Auto-Control Movement | Drive the Platform behavior automatically. Disable to move the character yourself from the path data. | check |
-| Path Strategy | How the character chooses between routes. Balanced: weighs distance and difficulty. Shortest Distance: the shortest route. Safest Route: short hops over long leaps. Ground-Hugging: walks whenever it can. No Falling: never drops down. Walk Only: never leaves its platform. | combo |
+| Path Strategy | How the character chooses between routes. Balanced: weighs distance and difficulty. Shortest Distance: the fastest route, taking risks. Safest Route: short hops over long leaps, no timed jumps onto moving platforms. Ground-Hugging: walks and rides wherever it can; long jumps and drops cost the most. No Falling: never drops down. Walk Only: never jumps or falls (walks, rides, slopes and portals only). | combo |
 | Smooth Paths | Skip unneeded waypoints so characters walk directly instead of tile by tile. | check |
 | Max Waypoint Time | Seconds to reach each waypoint before giving up and triggering On waypoint stuck. | float |
 | Coyote Time | Seconds after walking off a ledge in which a jump still works. Needs Ledge Restriction disabled. 0 = off. | float |
@@ -115,7 +115,7 @@ npm run dev
 | Set crowd feature | Enable or disable one of the features that help groups of characters share a map. | Feature             *(combo)* <br>State             *(combo)* <br> |
 | Set max paths per tick | Set how many pathfinding requests can be processed per game tick. Higher values reduce latency but increase CPU cost per frame. Default is 1. | Count             *(number)* <br> |
 | Set max traversal drop | Limit how far down this character will ever descend by air: jumps and falls with a larger net drop are excluded from its paths, so it descends via slopes and portals instead. For heavy units and fall damage. | Drop             *(number)* <br> |
-| Set path strategy | Change how routes are picked. Balanced: distance and difficulty weighed equally. Shortest Distance: fastest route, momentum jumps included. Safest Route: short hops and drops over long leaps. Ground-Hugging: walk whenever possible. No Falling: never descend by air; slopes and portals only. Walk Only: never jump or fall at all; stay on the platform. | Strategy             *(combo)* <br> |
+| Set path strategy | Change how routes are picked. A path being followed is planned again with the new strategy. Balanced: distance and difficulty weighed equally. Shortest Distance: fastest route, momentum jumps included. Safest Route: short hops and drops over long leaps. Ground-Hugging: walk and ride whenever possible. No Falling: never descend by air; slopes, portals and moving platforms only. Walk Only: never jump or fall at all. | Strategy             *(combo)* <br> |
 | Set re-path cooldown | Set the minimum time in seconds between automatic re-path attempts. Lower values = more responsive re-pathing but more CPU usage. Default is 0.5 seconds. | Seconds             *(number)* <br> |
 | Set re-path threshold | Set how many tiles the character can drift from the path before automatic re-pathing triggers. Higher values = more tolerance for deviation. | Tiles             *(number)* <br> |
 | Set separation setting | Change an idle separation setting: Distance (personal space in pixels, 0 = off), Cooldown (rest after giving up, in seconds, 0 = never rest), or Give-up time (trying time before resting, in seconds). | Setting             *(combo)* <br>Value             *(number)* <br> |

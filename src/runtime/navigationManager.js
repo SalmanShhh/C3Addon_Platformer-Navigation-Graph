@@ -150,6 +150,14 @@ class NavigationManager {
     // navKey -> physics signature the current graph was fully built with
     // (graphBuild.js _physicsSignature); regional patches must match it
     this.graphBuildParams = new Map();
+    // navKey -> Map(rounded jump physics key -> small id): kinds of character
+    // whose jump checks are stored as bits on jump edges (pathfinding.js)
+    this.jumpClasses = new Map();
+    // navKey -> { tick, inst, rank }: the build owner chosen this tick
+    // (graphBuild.js _preferredBuilder)
+    this.builderPicks = new Map();
+    // navKey -> { tick, value }: needsRegeneration answered once per tick
+    this._regenChecks = new Map();
 
     // objectType -> whether instances of it can be Solid / Jump-thru obstacles
     // (cached so the instancecreate hook costs one Map lookup per creation)
@@ -439,6 +447,9 @@ class NavigationManager {
         this.scanJobs.delete(navKey);
         this.pendingPatches.delete(navKey);
         this.graphBuildParams.delete(navKey);
+        this.jumpClasses.delete(navKey);
+        this.builderPicks.delete(navKey);
+        this._regenChecks.delete(navKey);
         // Portal/hazard/elevator stores deliberately survive: see hookLayoutEnd.
         for (const key of this.setupStamps.keys()) {
           if (key.startsWith(navKey + "#")) this.setupStamps.delete(key);
@@ -480,14 +491,37 @@ class NavigationManager {
     }
   }
 
-  /** Returns true if any subscriber for this nav key has not yet generated its graph. */
-  needsRegeneration(navKey) {
-    const subs = this.subscribers.get(navKey);
-    if (!subs || subs.size === 0) return false;
-    for (const inst of subs) {
-      if (!inst.graphGenerated) return true;
+  /** Returns true if any subscriber for this nav key has not yet generated
+   *  its graph. With a tick, the answer is worked out once per map per tick
+   *  (every character asks every tick; looping over all of them each time
+   *  was quadratic in the crowd size). A change within the tick is seen the
+   *  next tick. */
+  needsRegeneration(navKey, tick) {
+    if (tick !== undefined) {
+      const c = this._regenChecks.get(navKey);
+      if (c && c.tick === tick) return c.value;
     }
-    return false;
+    let value = false;
+    const subs = this.subscribers.get(navKey);
+    if (subs && subs.size > 0) {
+      for (const inst of subs) {
+        if (!inst.graphGenerated) { value = true; break; }
+      }
+    }
+    // Only "nothing to do" is remembered: a cached "needed" could start a
+    // second full rebuild after the first finished within the same tick
+    if (tick !== undefined && !value) this._regenChecks.set(navKey, { tick, value });
+    return value;
+  }
+
+  /** A small id for one kind of character (its rounded jump physics key) on
+   *  a map, stable for the map's lifetime. */
+  jumpClassId(navKey, key) {
+    let m = this.jumpClasses.get(navKey);
+    if (!m) this.jumpClasses.set(navKey, m = new Map());
+    let id = m.get(key);
+    if (id === undefined) m.set(key, id = m.size);
+    return id;
   }
 
   /** Claims ownership of an in-progress incremental graph build for a nav key. */

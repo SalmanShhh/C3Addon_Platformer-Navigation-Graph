@@ -12,20 +12,29 @@ import { globalNavManager } from "./navigationManager.js";
 //     frames with a different collision footprint, Solid / Jump-thru /
 //     collision switches (_checkMoverShape) and tilemap tile edits
 //     (_sweepTilemaps).
-//  2. A dynamic object WITHOUT a ride link (crusher, saw, moving spike block)
-//     gets a DANGER AREA: a rect hazard tagged moverUid over its box plus its
-//     travel range (_syncMoverDangerAreas). Routes avoid it, patrols turn
-//     before it, HazardCount leaves it out.
+//  2. A dynamic object gets a DANGER AREA: a rect hazard tagged moverUid over
+//     its box plus its travel range (_syncMoverDangerAreas). Routes avoid it,
+//     patrols turn before it, HazardCount leaves it out, and the tiles it
+//     covers are flagged inMoverPath so the closest-point fallback never
+//     parks a character under it. A platform WITH a ride link is still a
+//     crusher for anyone under it: its area (noSpread) has no margin and
+//     covers only tiles more than half a tile inside its sweep, so the
+//     ledges it is boarded from keep their cost.
 //     A character that must walk through one waits at the edge until the
 //     obstacle will stay out of its way long enough to cross
-//     (_waitForCrossingWindow, "go when the crusher is up"). Moving hazard
+//     (_waitForCrossingWindow, "go when the crusher is up"). Jumps and falls
+//     through an area are priced like walking through it and timed the same
+//     way before launch (_flightDangerFactor, _waitForFlightWindow); one an
+//     obstacle blocks at every point of its travel is avoided for a while
+//     (_avoidFlight). Moving hazard
 //     objects (hazards.js) reuse the same envelope, swept area and timing.
 //  3. Back-and-forth movers get an automatic RIDE LINK: a two-way portal of
 //     type "ride" (tag "moving_platform") between the static ledges at the two
 //     ends of the platform's travel, so the existing portal ACEs and triggers
 //     (On portal entry, Pause at portal, PortalCountByTag...) work with it.
 //     Up-and-down movers also link ledges they line up with mid-travel
-//     (_levelCrossing), platforms in a row form one link across the chain
+//     (_levelCrossing) and get jump-up entries from ledges below their lowest
+//     point (_syncJumpEntries, ride.jumpUp), platforms in a row form one link across the chain
 //     (_syncRideChains; sideways neighbours are learned by watching them
 //     meet, _watchPlatformMeetings), and platforms too fast to ride get none
 //     (_unrideableReason).
@@ -51,6 +60,8 @@ const TILE_UNKNOWN = -2;         // snapshot cell not read yet (empty tiles read
 // spike blocks): hazard severity (a cost multiplier: routes avoid it, but still
 // cross when there is no other way).
 const MOVER_DANGER_SEVERITY = 8;
+// Seconds a character keeps off a jump a moving obstacle kept blocking
+const AVOID_FLIGHT_TIME = 10;
 const RIDE_TAG = "moving_platform";
 // A platform is only ridden if, where it lines up with a ledge, its deck stays
 // within a step of it for at least two frames at 60 fps (speed <= step / (2/60))
@@ -339,8 +350,8 @@ export default {
       let orphans = null;
       for (const [id, portal] of portalsMap) {
         if (!portal.ride) continue;
-        // Chain links are rebuilt by the watcher's first chain pass
-        if (portal.ride.chain) { (orphans ??= []).push(id); continue; }
+        // Chain links and jump-up entries are rebuilt by the watcher
+        if (portal.ride.chain || portal.ride.jumpUp) { (orphans ??= []).push(id); continue; }
         const rec = st.recs.get(portal.ride.platUid);
         if (rec && !rec.ridePortalId) rec.ridePortalId = id;
         else (orphans ??= []).push(id);
@@ -776,32 +787,50 @@ export default {
     // instead of each querying every obstacle (crossing timing).
     if (!st.zoneRecs) st.zoneRecs = [];
     st.zoneRecs.length = 0;
+    // The danger areas themselves, for pricing jumps and falls through them
+    // (_flightDangerFactor)
+    if (!st.costZones) st.costZones = [];
+    st.costZones.length = 0;
     const cs = this.cellSize;
     for (const [uid, hid] of st.zones) {
       const rec = st.recs.get(uid);
-      if (!rec || !rec.dynamic || rec.ridePortalId || rec.chainPortalId) {
+      if (!rec || !rec.dynamic) {
         if (hazards.delete(hid)) this._markHazardCostsDirty();
         st.zones.delete(uid);
       }
     }
     for (const rec of st.active) {
-      if (!rec.dynamic || rec.ridePortalId || rec.chainPortalId) continue;
-      const box = this._moverDangerBox(rec);
+      if (!rec.dynamic) continue;
+      // A platform that can be ridden is still a crusher for anyone under
+      // it (a deck bobbing down into the floor, a lift coming down its
+      // shaft). Its area has no margin and marks only the tiles whose middle
+      // lies more than half a tile inside its sweep, without Hazard Radius
+      // spread: the ledges it is boarded from sit beside it and keep their
+      // normal cost.
+      const rideable = !!(rec.ridePortalId || rec.chainPortalId);
+      const box = this._moverDangerBox(rec, rideable ? 0 : cs * 0.25);
       if (!box) continue;
       st.zoneRecs.push(rec);
-      const w = box.r - box.l, h = box.b - box.t;
+      let l = box.l, r = box.r;
+      if (rideable) {
+        l += cs / 2 - 1; r -= cs / 2 - 1;
+        if (r - l < 1) { const mid = (box.l + box.r) / 2; l = mid - 0.5; r = mid + 0.5; }
+      }
+      const w = r - l, h = box.b - box.t;
       let zone = hazards.get(st.zones.get(rec.uid));
       if (!zone) {
         const id = globalNavManager.nextHazardId++;
-        zone = { id, type: "rect", x: box.l, y: box.t, width: w, height: h, severity: MOVER_DANGER_SEVERITY, moverUid: rec.uid };
+        zone = { id, type: "rect", x: l, y: box.t, width: w, height: h, severity: MOVER_DANGER_SEVERITY, moverUid: rec.uid, noSpread: rideable };
         hazards.set(id, zone);
         st.zones.set(rec.uid, id);
         this._markHazardCostsDirty();
-      } else if (Math.abs(zone.x - box.l) > cs / 4 || Math.abs(zone.y - box.t) > cs / 4 ||
+      } else if (zone.noSpread !== rideable ||
+                 Math.abs(zone.x - l) > cs / 4 || Math.abs(zone.y - box.t) > cs / 4 ||
                  Math.abs(zone.width - w) > cs / 4 || Math.abs(zone.height - h) > cs / 4) {
-        zone.x = box.l; zone.y = box.t; zone.width = w; zone.height = h;
+        zone.x = l; zone.y = box.t; zone.width = w; zone.height = h; zone.noSpread = rideable;
         this._markHazardCostsDirty();
       }
+      st.costZones.push(zone);
     }
     // Moving hazard objects (Add hazard from object) get the same crossing
     // timing; hazards.js keeps their records and boxes current
@@ -810,10 +839,11 @@ export default {
 
   /** The world area a moving object sweeps: its bounding box, plus its
    *  travel range once that is known, plus every angle it turns through, with
-   *  a quarter-cell margin. Also caches the object's current box. Both are
+   *  a margin (a quarter cell by default; none for rideable platforms).
+   *  Also caches the object's current box. Both are
    *  stored on the record and reused (no allocation per tick); called once
    *  per map per tick, for obstacles here and for hazard objects (hazards.js). */
-  _moverDangerBox(rec) {
+  _moverDangerBox(rec, margin) {
     let bb;
     try { bb = rec.inst.getBoundingBox(); } catch (e) { rec.dangerBox = null; return null; }
     const cur = rec.curBox || (rec.curBox = { l: 0, t: 0, r: 0, b: 0 });
@@ -822,14 +852,16 @@ export default {
     const env = rec.env;
     const known = env && env.established;
     if (known) {
-      const grow = (p) => {
+      // The poses at the four ends of its travel (no closure per call: this
+      // runs for every moving object every tick)
+      for (let i = 0; i < 4; i++) {
+        const p = i === 0 ? env.minX : i === 1 ? env.maxX : i === 2 ? env.minY : env.maxY;
         if (p.left < l) l = p.left;
         if (p.top < t) t = p.top;
         if (p.right > r) r = p.right;
         const pb = p.bottom ?? p.top;
         if (pb > b) b = pb;
-      };
-      grow(env.minX); grow(env.maxX); grow(env.minY); grow(env.maxY);
+      }
     }
     const s = env && env.spin;
     if (s) {
@@ -840,7 +872,7 @@ export default {
       r = Math.max(r, (known ? env.maxX.x : rec.x) + s.r);
       b = Math.max(b, (known ? env.maxY.y : rec.y) + s.b);
     }
-    const m = this.cellSize * 0.25;
+    const m = margin === undefined ? this.cellSize * 0.25 : margin;
     const box = rec.dangerBox || (rec.dangerBox = { l: 0, t: 0, r: 0, b: 0 });
     box.l = l - m; box.t = t - m; box.r = r + m; box.b = b + m;
     return box;
@@ -898,7 +930,11 @@ export default {
       // Inside (keep going) or still far. The area has a quarter-cell safety
       // margin: standing in it is still "at the edge", not crossing.
       if (gap < -this.cellSize * 0.25 || (gap > lookahead && !watching)) continue;
-      if (right ? walkEndX < zone.l : walkEndX > zone.r) continue;        // the path stops before it
+      // The path stops before it. Under a rideable platform, a walk ending
+      // within half a tile of its edge is a walk to the ledge it is boarded
+      // from (the ride then times the platform itself).
+      const endInset = rec.ridePortalId || rec.chainPortalId ? this.cellSize * 0.5 : 0;
+      if (right ? walkEndX < zone.l + endInset : walkEndX > zone.r - endInset) continue;
       if (rec.uid === this._crossGo) { goSeen = true; continue; }       // already going
       if (this._crossingIsSafe(rec, bb, zone, right, now)) {
         this._crossGo = rec.uid; goSeen = true;
@@ -930,7 +966,7 @@ export default {
   /** Whether the character (bounding box bb) can walk across `zone` starting
    *  now without the obstacle reaching its body. Also times the obstacle's
    *  open windows while the character waits (see the section comment). */
-  _crossingIsSafe(rec, bb, zone, right, now) {
+  _crossingIsSafe(rec, bb, zone, right, now, flight) {
     const env = rec.env;
     const horizontal = (env.maxX.x - env.minX.x) >= (env.maxY.y - env.minY.y);
     const lo = horizontal ? env.minX.x : env.minY.y;
@@ -944,9 +980,12 @@ export default {
     // The space the body sweeps while crossing: from where it stands to past
     // the area's far edge; from just above its head down to (not including)
     // the floor it walks on, so a block level with the floor does not count.
+    // A jump or fall (flight) passes its own corridor: launch to landing,
+    // up to the apex (_waitForFlightWindow).
     const w = bb.right - bb.left;
-    const cx1 = right ? bb.left : zone.l - w, cx2 = right ? zone.r + w : bb.right;
-    const cy1 = bb.top - 2, cy2 = bb.bottom - 1;
+    const cx1 = flight ? flight.x1 : (right ? bb.left : zone.l - w);
+    const cx2 = flight ? flight.x2 : (right ? zone.r + w : bb.right);
+    const cy1 = flight ? flight.y1 : bb.top - 2, cy2 = flight ? flight.y2 : bb.bottom - 1;
 
     // Positions p' (along the axis) at which the obstacle overlaps that space
     let bLo, bHi;
@@ -961,19 +1000,24 @@ export default {
     // never leaves a gap: waiting cannot help, so go (its cost already made
     // this the route of last resort)
     if (rec.passable && env.established && lo > bLo && hi < bHi) return true;
+    // A solid one in a flight's way at every point of its travel: no timing
+    // gets the jump through ("never": the caller routes around it)
+    if (flight && env.established && lo > bLo && hi < bHi) return "never";
 
     // Time to get across from a standstill, with a margin
     const dist = right ? zone.r - bb.left : bb.right - zone.l;
     const maxSpeed = this.platformProps.maxSpeed || 200;
     const accel = this.platformProps.acceleration || 1500;
-    const crossTime = (dist / maxSpeed + maxSpeed / (2 * accel)) * 1.15 + 0.1;
+    const crossTime = flight ? flight.time : (dist / maxSpeed + maxSpeed / (2 * accel)) * 1.15 + 0.1;
 
     // Window timing for this obstacle. openSince: when the way last opened
     // (-1 while blocked). window: the length of the last open window seen
     // (-1 = none yet; one that was already open on arrival is shorter than
     // the real one, which only errs on the safe side).
     let obs = this._crossObs;
-    if (!obs || obs.uid !== rec.uid) obs = this._crossObs = { uid: rec.uid, openSince: -1, window: -1 };
+    if (!obs || obs.uid !== rec.uid || obs.flight !== !!flight) {
+      obs = this._crossObs = { uid: rec.uid, openSince: -1, window: -1, flight: !!flight };
+    }
     if (p > bLo && p < bHi) {
       // In the way right now
       if (obs.openSince >= 0) { obs.window = now - obs.openSince; obs.openSince = -1; }
@@ -1019,6 +1063,245 @@ export default {
       }
     }
     return Infinity;
+  },
+
+  // ==========================================================================
+  // Flight timing: the same idea for jumps and falls. A jump that passes
+  // through the space a moving obstacle sweeps (under a bobbing platform, past
+  // a crusher) costs as much in the search as walking through it
+  // (_flightDangerFactor), and the character waits on the ground until the
+  // obstacle will stay out of the flight's corridor for the whole flight
+  // (_waitForFlightWindow). A jump the obstacle blocks at every point of its
+  // travel, or one that never opens, is avoided for a while (_avoidFlight)
+  // and the character re-paths around it.
+  // ==========================================================================
+
+  /** MOVER_DANGER_SEVERITY when the flight from (fx, fy) to (tx, ty) rising
+   *  peak px above the launch passes through a moving obstacle's danger
+   *  area, otherwise 1. A few comparisons per danger area on the map;
+   *  nothing on maps without moving obstacles. */
+  _flightDangerFactor(fx, fy, tx, ty, peak, zoneList, union) {
+    // The search passes the map's danger areas in (looked up once per
+    // search), with one box around all of them that most edges miss
+    let zones = zoneList;
+    if (!zones) { const st = globalNavManager.movers.get(this.navKey); zones = st && st.costZones; }
+    if (!zones || zones.length === 0) return 1;
+    const halfW = (this.characterWidth || this.cellSize) / 2;
+    const halfH = (this.characterHeight || this.cellSize) / 2;
+    const l = Math.min(fx, tx) - halfW, r = Math.max(fx, tx) + halfW;
+    const t = Math.min(fy, ty) - (peak || 0) - halfH, b = Math.max(fy, ty) + halfH - 2;
+    if (union && (union.r <= l || union.l >= r || union.b <= t || union.t >= b)) return 1;
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      if (z.x < r && z.x + z.width > l && z.y < b && z.y + z.height > t) return MOVER_DANGER_SEVERITY;
+    }
+    return 1;
+  },
+
+  /** One box around a list of danger areas (once per search). */
+  _zonesUnion(zones) {
+    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      if (z.x < l) l = z.x;
+      if (z.y < t) t = z.y;
+      if (z.x + z.width > r) r = z.x + z.width;
+      if (z.y + z.height > b) b = z.y + z.height;
+    }
+    return { l, t, r, b };
+  },
+
+  /** How high a jump edge or step really rises above its launch: the
+   *  commanded peak with Jump Sustain, the full jump without it (the jump
+   *  then always rises to its full height). */
+  _flightRise(action, peakHeight) {
+    if (action !== "jump" && action !== "coyote_jump") return 0;
+    if ((this.platformProps.jumpSustain || 0) > 0 && peakHeight > 0) return Math.min(this.maxJumpHeight, peakHeight);
+    return this.maxJumpHeight;
+  },
+
+  /** Called by the action dispatcher before a jump or fall leaves the
+   *  ground. Returns true while the character should stand still and wait
+   *  for a moving obstacle to clear the flight's corridor. Once it goes, the
+   *  decision holds for that path step (_flightGo). */
+  _waitForFlightWindow(waypoint, targetX, targetY) {
+    if (!waypoint || this._flightGo === waypoint) return false;
+    const st = globalNavManager.movers.get(this.navKey);
+    const recs = st && st.zoneRecs;
+    const pb = this.platformBehavior;
+    if (!recs || recs.length === 0 || !pb.isOnFloor || this._wpWasAirborne || this.doubleJumpPhase) {
+      this._flightGo = waypoint;
+      return false;
+    }
+    let bb;
+    try { bb = this.instance.getBoundingBox(); } catch (e) { return false; }
+    const cs = this.cellSize;
+    const g = this.platformProps.gravity || 1500;
+    const prev = this.currentWaypoint > 0 ? this.currentPath[this.currentWaypoint - 1] : null;
+    const fx = prev ? prev.x : this.instance.x;
+    const feet = bb.bottom, w = bb.right - bb.left, h = bb.bottom - bb.top;
+    const landFeet = waypoint.node ? this._cellTop(waypoint.node.gy + 1) : targetY + cs / 2;
+    const rise = waypoint.requiresDoubleJump ? this.maxJumpHeight : this._flightRise(waypoint.action, waypoint.peakHeight);
+    const apexFeet = feet - rise;
+    // The flight's corridor (a little wider for the run-up of a momentum jump)
+    const pad = waypoint.requiresMomentum ? cs / 2 : 0;
+    const flight = {
+      x1: Math.min(bb.left, Math.min(fx, targetX) - w / 2) - pad,
+      x2: Math.max(bb.right, Math.max(fx, targetX) + w / 2) + pad,
+      y1: Math.min(apexFeet, landFeet) - h - 2,
+      y2: Math.max(feet, landFeet) - 1,
+      time: 0,
+    };
+    const up = rise > 0 ? Math.sqrt(2 * rise / g) : 0;
+    const down = Math.sqrt(2 * Math.max(0, landFeet - apexFeet) / g);
+    const run = Math.abs(targetX - fx) / (this.platformProps.maxSpeed || 200);
+    flight.time = (Math.max(up + down, run) + (waypoint.requiresMomentum ? 0.6 : 0.15)) * 1.15 + 0.1;
+
+    const now = this.instance.runtime.gameTime;
+    const cx = (bb.left + bb.right) / 2, cy = (bb.top + bb.bottom) / 2;
+    let blocker = null, never = false, under = false;
+    for (let i = 0; i < recs.length; i++) {
+      const rec = recs[i];
+      const z = rec.dangerBox;
+      if (!z || !rec.env) continue;
+      // A rideable deck's edge may graze the flight by a quarter tile (it
+      // pushes a character aside instead of crushing it), so jumps onto
+      // the ledges beside it stay usable
+      const graze = rec.ridePortalId || rec.chainPortalId ? cs / 4 : 0;
+      if (z.r <= flight.x1 + graze || z.l >= flight.x2 - graze || z.b <= flight.y1 || z.t >= flight.y2) continue;
+      const fl = graze ? { x1: flight.x1 + graze, x2: flight.x2 - graze, y1: flight.y1, y2: flight.y2, time: flight.time } : flight;
+      const verdict = this._crossingIsSafe(rec, bb, z, targetX >= fx, now, fl);
+      if (verdict === true) continue;
+      blocker = rec;
+      never = verdict === "never";
+      under = cx > z.l && cx < z.r && cy > z.t && cy < z.b;
+      break;
+    }
+    const dt = this.instance.dt;
+    if (!blocker) {
+      this._flightGo = waypoint;
+      this._flightWait = 0;
+      this._crossObs = null;
+      return false;
+    }
+    // Blocked at every point of its travel, or waiting where the obstacle
+    // itself comes down: route around this jump instead
+    if (never || under) {
+      const what = waypoint.action.replace("_", " ");
+      if (this.enableDebug) this._log(never
+        ? "Moving obstacle (UID " + blocker.uid + ") blocks this " + what + " at every point of its travel: repathing around it"
+        : "Standing in a moving obstacle's way (UID " + blocker.uid + ") with the " + what + " blocked: repathing out of it");
+      this._avoidFlight(prev, waypoint);
+      this._flightWait = 0;
+      this._rePath();
+      return true;
+    }
+    if (!this._flightWait && this.enableDebug) this._log("Waiting for a moving obstacle (UID " + blocker.uid + ") to clear the " + waypoint.action.replace("_", " ") + " before going");
+    this._flightWait = (this._flightWait || 0) + dt;
+    if (this._flightWait > this.maxWaypointTime * 3) {
+      this._log("The way never cleared: repathing around this jump");
+      this._avoidFlight(prev, waypoint);
+      this._flightWait = 0;
+      this._rePath();
+      return true;
+    }
+    this.timeAtWaypoint = Math.max(0, this.timeAtWaypoint - dt); // waiting is not stuck
+    this._walkStuckCount = 0;
+    return true;
+  },
+
+  /** An idle character with part of its body inside the space a moving
+   *  obstacle sweeps steps out onto its own ground, away from the obstacle,
+   *  so a rising deck or a crusher cannot catch it. It happens when a path
+   *  ends within arrival tolerance of a ledge flush with a moving platform's
+   *  column: up to a third of the body hangs over it. Only small overlaps
+   *  (at most the body's width) are stepped out of, only with ground to step
+   *  onto, and for at most 1.5 seconds per spot. Returns true while
+   *  stepping. Idle characters only; a few comparisons per moving obstacle. */
+  _stepClearOfMovers(dt) {
+    const pb = this.platformBehavior;
+    if (!this.autoControl || !pb || this.hasPath || this.pathPending || this.portalState !== "none") return false;
+    const st = globalNavManager.movers.get(this.navKey);
+    const recs = st && st.zoneRecs;
+    if (!recs || recs.length === 0 || !pb.isOnFloor) { this._clearT = 0; return false; }
+    // Cheap pre-check on the character's position and size before asking for
+    // its bounding box (this runs for every idle character every tick)
+    const ix = this.instance.x, iy = this.instance.y;
+    const hw = (this.characterWidth || this.cellSize) / 2 + 2, hh = (this.characterHeight || this.cellSize) + 2;
+    let near = false;
+    for (let i = 0; i < recs.length && !near; i++) {
+      const z = recs[i].dangerBox;
+      near = !!z && z.l < ix + hw && z.r > ix - hw && z.t < iy + hh && z.b > iy - hh;
+    }
+    if (!near) { this._clearT = 0; return false; }
+    let bb;
+    try { bb = this.instance.getBoundingBox(); } catch (e) { return false; }
+    const w = bb.right - bb.left;
+    for (let i = 0; i < recs.length; i++) {
+      const rec = recs[i];
+      const z = rec.dangerBox;
+      if (!z) continue;
+      if (z.b <= bb.top || z.t >= bb.bottom - 1) continue; // not at body height (level with the feet is fine)
+      if (z.r <= bb.left || z.l >= bb.right) continue;
+      if (this._standingOnPlatform(rec)) continue; // riding it (a destination on its deck)
+      const right = (z.l + z.r) / 2 < this.instance.x; // step away from its middle
+      const overlap = right ? z.r - bb.left : bb.right - z.l;
+      if (overlap > w) continue; // well inside it: not an edge overhang
+      if (overlap < 2) continue; // touching its edge: nothing to catch
+      // Ground to step onto, and a little time to do it
+      const targetX = right ? z.r + w / 2 + 2 : z.l - w / 2 - 2;
+      if (!this.getNode(this._toGX(targetX), this._toGY(bb.bottom - 2))) continue;
+      this._clearT = (this._clearT || 0) + dt;
+      if (this._clearT > 1.5) return false;
+      if (this._clearT <= dt) this._log("Stepping back from a moving obstacle's way (UID " + rec.uid + ", " + Math.round(overlap) + "px over its edge)");
+      try { if (pb.isByWall(right ? "right" : "left")) return false; } catch (e) {}
+      pb.simulateControl(right ? "right" : "left");
+      return true;
+    }
+    this._clearT = 0;
+    return false;
+  },
+
+  /** Keeps this character off one jump or fall (prev step's node to this
+   *  step's node) for AVOID_FLIGHT_TIME seconds (_isEdgeAllowed). */
+  _avoidFlight(prev, waypoint) {
+    if (!prev || !prev.node || !waypoint.node) return;
+    const now = this.instance.runtime.gameTime;
+    // Keyed by the node objects themselves (from node -> to node -> until),
+    // so the search's check is two object-keyed lookups, no string building
+    if (!this._avoidFlights) this._avoidFlights = new Map();
+    let to = this._avoidFlights.get(prev.node);
+    if (!to) this._avoidFlights.set(prev.node, to = new Map());
+    to.set(waypoint.node, now + AVOID_FLIGHT_TIME);
+    this._avoidNow = now;
+  },
+
+  /** Whether the jump or fall from -> to is one this character avoids for
+   *  now (against the time _pruneAvoids last took; the search's hot path). */
+  _flightAvoided(from, to) {
+    const m = this._avoidFlights.get(from);
+    const until = m && m.get(to);
+    return until !== undefined && until > this._avoidNow;
+  },
+
+  /** Drops avoided jumps and ride links whose time is up, once per search
+   *  (_runAStar, _floodGraph), and empties the maps entirely when nothing is
+   *  left, so the search's checks are skipped again. */
+  _pruneAvoids() {
+    if (!this._avoidFlights && !this._avoidPortals) return;
+    const now = this.instance.runtime.gameTime;
+    this._avoidNow = now;
+    if (this._avoidFlights) {
+      for (const [from, m] of this._avoidFlights) {
+        for (const [to, until] of m) if (until <= now) m.delete(to);
+        if (m.size === 0) this._avoidFlights.delete(from);
+      }
+      if (this._avoidFlights.size === 0) this._avoidFlights = null;
+    }
+    if (this._avoidPortals) {
+      for (const [id, until] of this._avoidPortals) if (until <= now) this._avoidPortals.delete(id);
+      if (this._avoidPortals.size === 0) this._avoidPortals = null;
+    }
   },
 
   // ==========================================================================
@@ -1263,6 +1546,8 @@ export default {
       cycle: env.cycle || 0,
     });
     rec.ridePortalId = portal.id;
+    if (horizontal) this._clearJumpEntries(rec);
+    else this._syncJumpEntries(rec, nodeA, nodeB, levelA, levelB, speed);
     if (isNew) {
       this._log(`Moving platform ${rec.uid}: ride link ${portal.id} between (${nodeA.gx},${nodeA.gy}) and (${nodeB.gx},${nodeB.gy})`);
     }
@@ -1324,6 +1609,95 @@ export default {
   _removeRideLink(rec) {
     this._removeRidePortal(rec.ridePortalId);
     rec.ridePortalId = 0;
+    this._clearJumpEntries(rec);
+  },
+
+  /** Removes a platform's jump-up entries (see _syncJumpEntries). */
+  _clearJumpEntries(rec) {
+    if (rec.jumpPortalIds) for (const id of rec.jumpPortalIds) this._removeRidePortal(id);
+    rec.jumpPortalIds = null;
+    rec.jumpEntries = null;
+  },
+
+  /** Jump-up entries for a platform moving up and down: on each side, the
+   *  ledge beside its column nearest in height below the deck's lowest point
+   *  that the map's best jumper can jump up from (the deck at least 3/4 of a
+   *  tile and at most its jump height less a quarter tile above the ground,
+   *  clear air above the ledge). Each gets a ride link of its own to the
+   *  higher end of the platform's link, with ride.jumpUp = that rise in px,
+   *  so a path can board by jumping onto the deck as it comes low, and ride
+   *  down and drop off there. Each character checks the jump against its own
+   *  physics (_isEdgeAllowed, _canJumpUp). rec.jumpEntries keeps them for
+   *  platform destinations (_sideBoardingLedges). */
+  _syncJumpEntries(rec, nodeA, nodeB, levelA, levelB, speed) {
+    const env = rec.env, cs = this.cellSize;
+    const params = globalNavManager.getAgentParams(this.navKey);
+    const reach = Math.max(this.maxJumpHeight || 0, params ? params.maxJumpHeight || 0 : 0) - cs / 4;
+    const charH = this.characterHeight || cs;
+    const entries = [];
+    let low = null;
+    try { low = this._platformDeck(rec, env.maxY); } catch (e) {}
+    if (low && reach > cs * 0.75) {
+      for (const side of ["left", "right"]) {
+        const step = side === "left" ? -1 : 1;
+        const gxStart = side === "left" ? this._toGX(low.left - 1) : this._toGX(low.right + 1);
+        const gyFirst = this._toGY(low.top + cs * 0.75) - 1, gyLast = this._toGY(low.top + reach) - 1;
+        let found = null;
+        for (let gy = gyFirst; gy <= gyLast && !found; gy++) {
+          const groundY = this._cellTop(gy + 1);
+          const rise = groundY - low.top;
+          if (rise <= cs * 0.75 || rise > reach) continue;
+          for (let k = 0; k <= 1 && !found; k++) {
+            const gx = gxStart + step * k;
+            const node = this.getNode(gx, gy);
+            if (!node || node === nodeA || node === nodeB) continue;
+            // The jump goes up beside the platform: clear air above the
+            // ledge up to a body height over the deck
+            let clear = true;
+            for (let cy = this._toGY(low.top - charH); cy < gy; cy++) {
+              if (this.isCellBlocked(gx, cy)) { clear = false; break; }
+            }
+            if (clear) found = { node, groundY, rise };
+          }
+        }
+        if (found) entries.push(found);
+      }
+    }
+    const ids = rec.jumpPortalIds || (rec.jumpPortalIds = []);
+    const upA = nodeA.y <= nodeB.y;
+    const top = upA ? nodeA : nodeB, topLevel = upA ? levelA : levelB;
+    const lowPose = { x: env.maxY.x, y: env.maxY.y };
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const dist = Math.hypot(top.x - e.node.x, top.y - e.node.y);
+      const cost = this._rideCost(dist / speed + (env.cycle > 0 ? env.cycle / 2 : 2)) + e.rise * (this.JUMP_COST || 1);
+      const placed = this._placeRidePortal(ids[i] || 0, e.node, top, cost, speed, {
+        platUid: rec.uid,
+        endA: lowPose,
+        endB: { x: topLevel.x, y: topLevel.y },
+        groundA: e.groundY,
+        groundB: this._cellTop(top.gy + 1),
+        cycle: env.cycle || 0,
+        jumpUp: e.rise,
+      });
+      ids[i] = placed.portal.id;
+      e.end = lowPose;
+      if (placed.isNew) {
+        this._log("Moving platform " + rec.uid + ": jump-up boarding link " + placed.portal.id + " from (" +
+          e.node.gx + "," + e.node.gy + "), " + Math.round(e.rise) + "px below its lowest deck");
+      }
+    }
+    for (let i = entries.length; i < ids.length; i++) this._removeRidePortal(ids[i]);
+    ids.length = entries.length;
+    rec.jumpEntries = entries;
+  },
+
+  /** Whether this character can jump up rise px onto a deck (never Walk
+   *  Only; a single jump less a quarter tile of margin). */
+  _canJumpUp(rise) {
+    if (this.pathStrategy === "walk_only") return false;
+    const h = this.platformProps.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
+    return rise <= h - this.cellSize / 4;
   },
 
   /** Ride links across two or more moving platforms in a row: a ledge on
@@ -1588,6 +1962,207 @@ export default {
       speed: 0, peakHeight: 0, requiresDoubleJump: false, requiresMomentum: false };
   },
 
+  /** Where a character stands on a platform's deck right now, offsetX from
+   *  the deck's left edge (kept clear of the edges): x, and y at the same
+   *  height above the surface as a ground waypoint (half a tile). Null when
+   *  the platform is gone. */
+  _deckSpot(rec, offsetX) {
+    let deck;
+    try { deck = this._platformDeck(rec, rec.inst.getBoundingBox()); } catch (e) { return null; }
+    const halfW = (this.characterWidth || this.cellSize) / 2;
+    const x = deck.right - deck.left > halfW * 2
+      ? Math.min(deck.right - halfW, Math.max(deck.left + halfW, deck.left + offsetX))
+      : (deck.left + deck.right) / 2;
+    return { x, y: deck.top - this.cellSize / 2 };
+  },
+
+  /** A path step ending on a moving deck (a platform destination) stores the
+   *  platform (ridePlan.deckUid) and the spot on it; this moves the step's
+   *  x, y to that spot as the platform is now. Lazy: called when the path is
+   *  read (waypoint expressions), at most once per tick per step, so paths
+   *  nobody reads cost nothing. Returns the step. */
+  _refreshDeckStep(wp) {
+    const plan = wp && wp.ridePlan;
+    if (!plan || plan.deckUid == null) return wp;
+    const tick = this.instance.runtime.tickCount;
+    if (plan.seenTick === tick) return wp;
+    plan.seenTick = tick;
+    const st = globalNavManager.movers.get(this.navKey);
+    const rec = st && st.recs.get(plan.deckUid);
+    const spot = rec ? this._deckSpot(rec, plan.offsetX) : null;
+    if (spot) { wp.x = spot.x; wp.y = spot.y; }
+    return wp;
+  },
+
+  /** A ride step that ends at a spot on the deck of platform rec, placed
+   *  there (not at the clicked point, which may be above the deck). */
+  _deckStep(portal, rec, plan) {
+    plan.deckUid = rec.uid;
+    const spot = this._deckSpot(rec, plan.offsetX);
+    return this._refreshDeckStep(this._rideStep(portal, spot ? spot.x : rec.x, spot ? spot.y : rec.y, plan));
+  },
+
+  /** For a platform moving up and down: ledges beside it that its deck lines
+   *  up with on the way, other than its link's two ends (floors a lift
+   *  passes, a ledge above the floor, the floor a bobbing deck sinks to).
+   *  Each with the platform position where the deck is level with it
+   *  (board). Ledges where the deck passes too fast to step on are left
+   *  out. The three nearest to (x, y), nearest first. */
+  _sideBoardingLedges(rec, portal, x, y) {
+    const env = rec.env;
+    if (!env || !env.established || env.maxY.y - env.minY.y <= env.maxX.x - env.minX.x) return [];
+    let hi, lo;
+    try { hi = this._platformDeck(rec, env.minY); lo = this._platformDeck(rec, env.maxY); } catch (e) { return []; }
+    const same = (n, px, py) => Math.abs(n.x - px) < 1 && Math.abs(n.y - py) < 1;
+    const out = [];
+    for (const side of ["left", "right"]) {
+      for (const l of this._ledgesAlongTravel(hi, lo, side)) {
+        const n = l.node;
+        if (same(n, portal.entryX, portal.entryY) || same(n, portal.exitX, portal.exitY)) continue;
+        const end = { x: env.minY.x, y: env.minY.y + (l.groundY - hi.top) };
+        if (this._unrideableReason(env, false, end, end)) continue;
+        out.push({ node: n, d: this.distance(x, y, n.x, n.y), board: { x: n.x, ground: l.groundY, end } });
+      }
+    }
+    // Ledges below the deck's lowest point it can be jumped onto from
+    // (not for the careful strategies: jumping onto a moving deck depends on
+    // timing; they board where the deck lines up)
+    if (rec.jumpEntries && this.pathStrategy !== "safest" && this.pathStrategy !== "simplest") {
+      for (const e of rec.jumpEntries) {
+        if (!this._canJumpUp(e.rise)) continue;
+        out.push({ node: e.node, d: this.distance(x, y, e.node.x, e.node.y),
+          board: { x: e.node.x, ground: e.groundY, end: e.end, jumpUp: e.rise } });
+      }
+    }
+    out.sort((a, b) => a.d - b.d);
+    return out.slice(0, 3);
+  },
+
+  /** Wait phase of a jump-up boarding: jumps when the deck is close beside
+   *  the character and will be low enough at the top of the jump to land on
+   *  it (its swing predicted with _deckShift from its measured speed). The
+   *  wait phase keeps the character beside the platform's column, never
+   *  under it. Returns true when it jumps. */
+  _jumpUpBoard(rec, pbb, abb, m) {
+    const pb = this.platformBehavior;
+    if (!pb.isOnFloor || !m || !m.measured || this.pathStrategy === "walk_only") return false;
+    const cs = this.cellSize;
+    const g = this.platformProps.gravity || 1500;
+    const h = this.platformProps.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
+    const d = abb.bottom - pbb.top; // how far the deck is above the feet
+    if (d <= cs * 0.25 || d > h * 3) return false;
+    const right = (pbb.left + pbb.right) / 2 > this.instance.x;
+    const gap = right ? pbb.left - abb.right : abb.left - pbb.right;
+    if (gap > cs || gap < -2) return false; // right beside it, not under it
+    // Fly the jump frame by frame against the deck's predicted swing. The
+    // character cannot move sideways while its feet are below the deck top
+    // (it is pressed against the platform's side), so it boards only if its
+    // feet clear the deck top and then stay above it long enough to
+    // accelerate over the edge (the gap plus a few pixels of overlap).
+    // Checking only the deck's height at the top of the jump left jumps a few
+    // pixels short of a deck that bottoms out just within reach.
+    const vy = m.vy || 0;
+    const now = this._jumpUpPlan(rec, d, vy, gap, 0);
+    if (!now.ok) return false;
+    // Jump at the best moment, not the first workable one (the first is
+    // always the tightest): hold while jumping a couple of frames later
+    // would clear the deck by more
+    const later = this._jumpUpPlan(rec, d, vy, gap, 2 / 60);
+    if (later.ok && later.peak > now.peak + 0.5) return false;
+    pb.simulateControl("jump");
+    this._log("Ride: jumping up onto the platform (" + Math.round(d) + "px up, clearing its top by " +
+      Math.round(now.peak) + "px, over its edge after " + now.over.toFixed(2) + "s)");
+    return true;
+  },
+
+  /** Flies a jump up onto a deck d px above the feet, launched delay
+   *  seconds from now, frame by frame against the deck's predicted swing.
+   *  Returns { ok, peak, over }: ok when the feet clear the deck top by 6px
+   *  and stay above it long enough to accelerate over its edge (the gap plus
+   *  a few pixels; the character cannot move sideways while pressed against
+   *  the platform's side), peak = the most the feet clear it by, over = when
+   *  they first do. Calibrated to the Platform behavior: the jump starts a
+   *  frame after the key, and frame-stepped motion peaks about v0 * dt / 2
+   *  below the formula height. The deck may run up to SLACK seconds early or
+   *  late (the swing prediction is only as good as the measured speed, and a
+   *  fast deck is tens of pixels off after a few frames of error). */
+  _jumpUpPlan(rec, d, vy, gap, delay) {
+    const g = this.platformProps.gravity || 1500;
+    const h = this.platformProps.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
+    const dt = this.instance.dt > 0 ? this.instance.dt : 1 / 60;
+    const v0 = Math.sqrt(2 * g * h);
+    const k = Math.max(0.5, (h - (v0 * dt) / 2) / h); // frame-stepped apex
+    const accel = this.platformProps.acceleration || 1500;
+    const maxSpeed = this.platformProps.maxSpeed || 200;
+    const needX = Math.max(0, gap) + 6;
+    const SLACK = 0.08;
+    const lag = delay + dt;
+    // Near the ends of its swing the deck barely moves, so its measured
+    // speed cannot tell whether it is about to rise or keep sinking: there,
+    // plan for both (a wrong guess cost a whole jump: 37px of predicted
+    // clearance, none in fact)
+    const env = rec && rec.env;
+    const amp = env && env.established ? (env.maxY.y - env.minY.y) / 2 : 0;
+    const w = env && env.cycle > 0 ? (2 * Math.PI) / env.cycle : 0;
+    const turning = amp > 0 && w > 0 && Math.abs(vy) < 0.4 * amp * w;
+    // The swing's phase is worked out once per plan, not for every step
+    const s1 = this._deckSwing(rec, vy), s2 = turning ? this._deckSwing(rec, -vy) : null;
+    const sink = (s, t) => Math.min(this._swingShift(s, Math.max(0, t - SLACK)),
+      this._swingShift(s, t), this._swingShift(s, t + SLACK));
+    const deckUp = (t) => d - (s2 ? Math.min(sink(s1, t), sink(s2, t)) : sink(s1, t));
+    const step = 1 / 60, tEnd = (2 * v0) / g;
+    let over = -1, peak = -Infinity, ok = false;
+    for (let t = step; t <= tEnd; t += step) {
+      const margin = k * (v0 * t - (g * t * t) / 2) - deckUp(t + lag);
+      if (margin > peak) peak = margin;
+      if (ok) continue;
+      if (over < 0) { if (margin >= 6) over = t; continue; }
+      if (margin < 0) break; // back below the deck top before getting over it
+      const tt = t - over;
+      if (Math.min(0.5 * accel * tt * tt, maxSpeed * tt) >= needX) ok = true;
+    }
+    return { ok, peak, over };
+  },
+
+  /** Ends a jump-up boarding that is not working out and re-paths. A
+   *  jump-up entry link is kept off for a while (_avoidPortal), so the new
+   *  path takes another way; a destination ride boarding from below only
+   *  re-paths (avoiding its link would block the whole platform). */
+  _giveUpJumpUp(ride, reason) {
+    const portal = this._getPortalsMap().get(ride.portalId);
+    if (portal && portal.ride && portal.ride.jumpUp) this._avoidPortal(ride.portalId);
+    this._abortRide(reason + ", trying another way");
+  },
+
+  /** Drop boarding (Shortest Distance only, the speedrunning strategy): the
+   *  deck is below the ledge, close beside it, within a drop this character
+   *  may take (No Falling never; the drop limit and Max Fall Distance), so
+   *  it steps off onto the deck right away instead of waiting for the deck
+   *  to line up with the ledge. Other strategies wait. */
+  _canDropBoard(pbb, feet, gap) {
+    if (this.pathStrategy !== "shortest") return false;
+    const cs = this.cellSize;
+    const drop = pbb.top - feet;
+    if (drop <= cs * 0.5 || gap > cs * 0.75) return false;
+    if (this.maxTraversalDrop >= 0 && drop > this.maxTraversalDrop) return false;
+    return drop <= this.maxFallDistance;
+  },
+
+  /** Keeps this character off one ride link for AVOID_FLIGHT_TIME seconds
+   *  (a jump-up boarding it kept missing). */
+  _avoidPortal(portalId) {
+    const now = this.instance.runtime.gameTime;
+    if (!this._avoidPortals) this._avoidPortals = new Map();
+    this._avoidPortals.set(portalId, now + AVOID_FLIGHT_TIME);
+    this._avoidNow = now;
+  },
+
+  /** Whether this character avoids ride link portalId for now. */
+  _portalAvoided(portalId) {
+    const until = this._avoidPortals.get(portalId);
+    return until !== undefined && until > this._avoidNow;
+  },
+
   /** For the closest-point fallback (Find path in nearest mode): a path to
    *  the point on a reachable platform's deck nearest the target, when that
    *  is clearly closer to the target than `bestDist` (the best point on
@@ -1619,11 +2194,39 @@ export default {
       if (d < bestDist - cs) candidates.push({ d, goal: { rec, portal: link.portal, x, y: deck.top, offsetX: x - deck.left } });
     }
     candidates.sort((a, b) => a.d - b.d);
-    for (const c of candidates) {
-      const path = this._pathOntoPlatform(c.goal, startX, startY, null);
+    // The three nearest platforms at most: each try is a reachability sweep
+    // plus searches (a closest-point fallback runs often in chase loops)
+    for (let i = 0; i < candidates.length && i < 3; i++) {
+      const path = this._pathOntoPlatform(candidates[i].goal, startX, startY, null);
       if (path) return path;
     }
     return null;
+  },
+
+  /** The graph node at a world point, or null. */
+  _nodeAtPoint(x, y) {
+    const g = this.worldToGrid(x, y);
+    return this.getNode(g.gx, g.gy);
+  },
+
+  /** Which of `nodes` this character can reach from (x, y): one flood of
+   *  the moves it may make (_isEdgeAllowed, capped at Max Search Nodes),
+   *  stopping as soon as all of them are found. Returns the Set of reached
+   *  ones, or null when there is no start node to flood from (callers then
+   *  search every candidate, as before). */
+  _reachableAmong(x, y, nodes) {
+    const start = this._nodeAtPoint(x, y);
+    if (!start) return null;
+    const want = new Set();
+    for (const n of nodes) if (n) want.add(n);
+    const found = new Set();
+    if (want.has(start)) found.add(start);
+    if (want.size === 0 || found.size === want.size) return found;
+    this._floodGraph(start, (conn, from, to) => this._isEdgeAllowed(conn, from, to, false), (node) => {
+      if (want.has(node)) found.add(node);
+      return found.size === want.size;
+    }, this.maxSearchNodes);
+    return found;
   },
 
   /** Whether this character stands on a platform's deck right now. */
@@ -1687,24 +2290,55 @@ export default {
       if (this._planBlockedForWalkOnly(portal, from + 1, idx + 1)) return null;
       const towardB = idx >= from;
       const legs = towardB ? chain.slice(from, idx + 1) : chain.slice(idx, from + 1).reverse();
-      return [this._hereWaypoint(), this._rideStep(portal, goal.x, goal.y, { towardB, legs, offsetX })];
+      return [this._hereWaypoint(), this._deckStep(portal, goal.rec, { towardB, legs, offsetX })];
     }
     let best = null, bestCost = Infinity;
+    // One reachability sweep from the start first, so a full search only
+    // runs toward boarding ledges that can be reached at all (a search for an
+    // unreachable ledge explores everything it can, in both directions)
+    const side = chain.length === 1 ? this._sideBoardingLedges(goal.rec, portal, startX, startY) : [];
+    const nodeA = this._nodeAtPoint(portal.entryX, portal.entryY);
+    const nodeB = this._nodeAtPoint(portal.exitX, portal.exitY);
+    const reach = this._reachableAmong(startX, startY, [nodeA, nodeB].concat(side.map((c) => c.node)));
     for (const towardB of [true, false]) {
       // Boarded at ledge A when heading toward B, and the other way round
       if (this._planBlockedForWalkOnly(portal, towardB ? 0 : chain.length + 1, idx + 1)) continue;
+      if (reach && !reach.has(towardB ? nodeA : nodeB)) continue;
       const path = this.findPath(startX, startY, towardB ? portal.entryX : portal.exitX, towardB ? portal.entryY : portal.exitY);
       if (!path) continue;
       const legs = towardB ? chain.slice(0, idx + 1) : chain.slice(idx).reverse();
       const cost = this._platformPathCost(path, legs.length);
       if (cost < bestCost) {
         bestCost = cost;
-        best = { path, step: this._rideStep(portal, goal.x, goal.y, { towardB, legs, offsetX }) };
+        best = { path, plan: { towardB, legs, offsetX } };
+      }
+    }
+    // A single platform moving up and down can also be boarded from any
+    // other ledge its deck lines up with (stairs or a ledge beside its
+    // travel, the floor it sinks to). A candidate is searched only if it
+    // could still beat the best so far (a path costs at least its straight
+    // distance).
+    if (chain.length === 1) {
+      for (const c of side) {
+        if (reach && !reach.has(c.node)) continue;
+        if (c.d + this.cellSize * 8 >= bestCost) continue;
+        const path = this.findPath(startX, startY, c.node.x, c.node.y);
+        if (!path) continue;
+        const cost = this._platformPathCost(path, 1);
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = { path, plan: { towardB: true, legs: chain.slice(), offsetX, board: c.board } };
+        }
       }
     }
     if (!best) return null;
+    best.step = this._deckStep(portal, goal.rec, best.plan);
     best.path.push(best.step);
-    this._log(`Target is on moving platform ${goal.rec.uid}: riding ${best.step.ridePlan.legs.length} platform(s) to it`);
+    if (this.enableDebug) {
+      const b = best.plan.board;
+      const from = b ? ` from the ledge at (${this._toGX(b.x)},${this._toGY(b.ground) - 1}) as it lines up` : "";
+      this._log(`Target is on moving platform ${goal.rec.uid}: riding ${best.plan.legs.length} platform(s) to it${from}`);
+    }
     return best.path;
   },
 
@@ -1774,9 +2408,11 @@ export default {
       phase: "wait",
       t: 0,
       phaseT: 0,
-      boardEnd: towardB ? r.endA : r.endB,
-      boardGround: towardB ? r.groundA : r.groundB,
-      boardX: towardB ? portal.entryX : portal.exitX, // centre of the boarding ledge cell
+      // Boarded at the link's ledge, or at another ledge the deck lines up
+      // with (plan.board, see _sideBoardingLedges)
+      boardEnd: plan && plan.board ? plan.board.end : (towardB ? r.endA : r.endB),
+      boardGround: plan && plan.board ? plan.board.ground : (towardB ? r.groundA : r.groundB),
+      boardX: plan && plan.board ? plan.board.x : (towardB ? portal.entryX : portal.exitX), // centre of the boarding ledge cell
       platSpeed: portal.speed || 60,                  // measured average speed
       prevPlat: null,                                 // platform position last tick (speed)
       exitEnd: towardB ? r.endB : r.endA,
@@ -1788,6 +2424,10 @@ export default {
       finalExitGround: towardB ? r.groundB : r.groundA,
       limit: Math.max(15, ((r.cycle || 0) * 3 + 5) * legs.length),
       stay: plan && plan.offsetX !== undefined ? { offsetX: plan.offsetX } : null, // destination on the last deck
+      // Boarded by jumping up onto the deck from a ledge below its lowest
+      // point (rise in px; 0 = stepped or hopped on as usual)
+      jumpUp: plan && plan.board ? (plan.board.jumpUp || 0) : (towardB && r.jumpUp ? r.jumpUp : 0),
+      dropBoard: false,         // stepping off a higher ledge onto the deck (_canDropBoard)
     };
     this.portalState = "riding";
   },
@@ -1835,6 +2475,7 @@ export default {
     out.tReach = Math.max(tH, tV);
     out.approaching = towardH > 1;
     out.measured = true;
+    out.vy = vy; // px/s, + = down
     out.speedToward = towardH; // px/s toward the ledge (negative: moving away)
     out.closing = towardH > 1 || towardV > 1 || (Math.abs(vx) < 1 && Math.abs(vy) < 1);
     return out;
@@ -1928,6 +2569,11 @@ export default {
     const maxSpeed = this.platformProps.maxSpeed || 200;
     const dropLimit = strategy === "no_drop" ? Math.max(0, this.maxTraversalDrop) : this.maxTraversalDrop;
     if (drop > 0 && dropLimit >= 0 && drop > dropLimit) return false;
+    // The careful strategies (Safest Route, Ground-Hugging) ride until the
+    // deck lines up with the exit: no jumping off, and no dropping off more
+    // than a small step down
+    const careful = strategy === "safest" || strategy === "simplest";
+    if (careful && drop > cs) return false;
     const dir = s > 0 ? "right" : "left";
 
     if (drop > cs * 0.5 && vy !== 0) drop = dropAt(Math.sqrt((2 * drop) / g)); // where it is on landing
@@ -1936,6 +2582,16 @@ export default {
       // Falling from the deck's edge: sideways drift while it falls
       const drift = maxSpeed * Math.sqrt((2 * drop) / g) * 0.8;
       if (gap + 4 - halfW > drift) return false;
+      // Room to step off: the space beside the deck's edge must be clear at
+      // body height, with a tile of headroom for a deck still rising (a
+      // rider pressed against a ledge's underside is carried up onto it)
+      const edge = s > 0 ? pbb.right : pbb.left;
+      const bodyH = abb.bottom - abb.top;
+      const gx1 = this._toGX(s > 0 ? edge + 1 : edge - halfW * 2), gx2 = this._toGX(s > 0 ? edge + halfW * 2 : edge - 1);
+      const gy1 = this._toGY(pbb.top - bodyH - cs), gy2 = this._toGY(pbb.top - 1);
+      for (let cgy = gy1; cgy <= gy2; cgy++) {
+        for (let cgx = gx1; cgx <= gx2; cgx++) if (this.isCellBlocked(cgx, cgy)) return false;
+      }
       ride.dismount = "drop";
       pb.simulateControl(dir);
       this._log("Ride: dropping off the platform to the exit (" + Math.round(drop) + "px down)");
@@ -1948,7 +2604,12 @@ export default {
     const landTime = (r) => (v0 + Math.sqrt(Math.max(0, 2 * g * (height - r)))) / g;
     let rise = -drop;                                    // > 0: the ledge is higher
     if (vy !== 0 && rise <= height) rise = -dropAt(landTime(rise)); // where it is on landing
-    if (rise > height * 0.85) return false;
+    // Margin under the jump's full height: Shortest Distance (speedrunning)
+    // goes as soon as the ledge is in reach with a quarter tile to spare
+    if (rise > (strategy === "shortest" ? height - cs * 0.25 : height * 0.85)) return false;
+    // Safest Route jumps off only for a short hop to something at about the
+    // same height (a gap in a chain of platforms); otherwise it rides on
+    if (careful && (Math.abs(rise) > cs * 0.5 || gap > cs * 2)) return false;
     const tLand = landTime(rise);
     const reach = maxSpeed * tLand * 0.8;                // standstill launch, as the graph assumes
     const travel = (ledgeNear - ax) * s + 4;             // body centre onto the ledge
@@ -1966,17 +2627,30 @@ export default {
    *  and slows down, so a straight-line guess drifts by tens of pixels over
    *  a jump. Falls back to the straight line without a known swing. */
   _deckShift(rec, vy, t) {
+    return this._swingShift(this._deckSwing(rec, vy), t);
+  },
+
+  /** The swing behind _deckShift, worked out once (amplitude, angular speed,
+   *  offset from the middle and phase), so a caller asking for many times
+   *  (the jump-up flight plan) does the trigonometry setup once. Without a
+   *  known up-and-down swing: the straight line at vy. */
+  _deckSwing(rec, vy) {
     const env = rec && rec.env;
-    if (!env || !env.established || !(env.cycle > 0)) return vy * t;
+    if (!env || !env.established || !(env.cycle > 0)) return { amp: 0, vy };
     const amp = (env.maxY.y - env.minY.y) / 2;
-    if (!(amp > 1) || amp < (env.maxX.x - env.minX.x) / 2) return vy * t; // not up and down
+    if (!(amp > 1) || amp < (env.maxX.x - env.minX.x) / 2) return { amp: 0, vy }; // not up and down
     let y;
-    try { y = rec.inst.y; } catch (e) { return vy * t; }
+    try { y = rec.inst.y; } catch (e) { return { amp: 0, vy }; }
     const w = (2 * Math.PI) / env.cycle;
     const off = Math.max(-amp, Math.min(amp, y - (env.minY.y + env.maxY.y) / 2));
     // Phase from where it is and which way it is going (off = A sin p, vy = A w cos p)
     const phase = Math.atan2(off / amp, vy / (amp * w));
-    return amp * Math.sin(phase + w * t) - off;
+    return { amp, w, off, phase, vy };
+  },
+
+  /** How far a swing (from _deckSwing) has moved after t seconds (+ = down). */
+  _swingShift(s, t) {
+    return s.amp ? s.amp * Math.sin(s.phase + s.w * t) - s.off : s.vy * t;
   },
 
   /** Ride state machine, one step per tick while portalState is "riding":
@@ -2031,6 +2705,12 @@ export default {
     // surface that is level or a little lower (stepping up is a hop); others
     // also hop up to half a tile.
     const canHop = this.pathStrategy !== "walk_only";
+    // The careful strategies (Safest Route, Ground-Hugging) give a deck that
+    // is a few pixels off the ledge half a second to come level before they
+    // hop the step (a rising or sinking deck usually gets there); one that
+    // stopped short still gets the hop after that
+    const careful = this.pathStrategy === "safest" || this.pathStrategy === "simplest";
+    const hopNow = () => !careful || ride.phaseT > 0.5;
     const steppable = (from, to) => canHop
       ? Math.abs(to - from) <= cs * 0.5
       : to - from >= -1 && to - from <= cs * 0.5;
@@ -2075,10 +2755,43 @@ export default {
     switch (ride.phase) {
       case "wait": {
         if (onPlat) { setPhase("ride"); return; }
+        // A deck above the character's head comes down onto the ledge (a
+        // platform bobbing into the floor, a lift coming down): wait beside
+        // its column, never under it. Step back out if under it already, and
+        // walk to the ledge edge only as far as the column.
+        if (pbb.top < abb.top) {
+          if (onFloor && abb.right > pbb.left + 2 && abb.left < pbb.right - 2) {
+            pb.simulateControl(m.side > 0 ? "left" : "right");
+            return;
+          }
+          m.ledgeEdge = m.side > 0 ? Math.min(m.ledgeEdge, pbb.left) : Math.max(m.ledgeEdge, pbb.right);
+        }
         const reachable = Math.abs(pbb.top - feet) <= cs * 0.5 && gapTo() <= cs * 0.75;
         if (!(reachable && (nearEnd(ride.boardEnd) || gapTo() <= 2 || m.closing))) {
+          if (ride.jumpUp) {
+            const prec = st ? st.recs.get(ride.platUid) : null;
+            if (this._jumpUpBoard(prec, pbb, abb, m)) {
+              ride.jumpUpLaunch = feet; // for the miss log: how high it really rose
+              ride.jumpUpTop = feet;
+              ride.jumped = true;
+              setPhase("board");
+              return;
+            }
+            // A cycle and a half without a moment it can make: take another way
+            const cycle = prec && prec.env && prec.env.cycle > 0 ? prec.env.cycle : 4;
+            if (ride.phaseT > cycle * 1.5 + 1) {
+              this._giveUpJumpUp(ride, "found no moment to jump up onto the platform");
+              return;
+            }
+          }
           if (this._jumpBoard(m, pbb, abb)) {
             ride.jumped = true;
+            setPhase("board");
+            return;
+          }
+          if (this._canDropBoard(pbb, feet, gapTo())) {
+            ride.dropBoard = true;
+            this._log("Ride: stepping off the ledge onto the platform below (" + Math.round(pbb.top - feet) + "px down)");
             setPhase("board");
             return;
           }
@@ -2102,10 +2815,41 @@ export default {
         if (onFloor) {
           // Still on the ledge: if the platform pulled away, wait for the next pass
           const reachable = Math.abs(pbb.top - feet) <= cs * 0.5 && gapTo() <= cs * 0.75;
+          // Stepping off onto a deck below: keep walking off the edge while it
+          // is still there to land on
+          if (!reachable && ride.dropBoard) {
+            if (this._canDropBoard(pbb, feet, gapTo())) { walkToward(platCX); return; }
+            ride.dropBoard = false;
+          }
           if (!reachable) {
             // Out of reach (it pulled away): stop pressing at once (the
             // character may arrive at full speed now), back to waiting soon.
-            if (ride.phaseT > 0.1) setPhase("wait");
+            if (ride.phaseT > 0.1) {
+              // A jump up onto the deck that fell back: twice, and this
+              // character takes another way for a while
+              if (ride.jumpUp && ride.jumped) {
+                ride.jumped = false;
+                ride.jumpUpMisses = (ride.jumpUpMisses || 0) + 1;
+                const best = ride.jumpUpBest;
+                ride.jumpUpBest = undefined;
+                // How high the jump really rose, against the planned height:
+                // far short means something stopped it (a ceiling, the deck)
+                const g = this.platformProps.gravity || 1500;
+                const hJ = this.platformProps.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
+                const v0 = Math.sqrt(2 * g * hJ);
+                const planned = hJ - (v0 * (this.instance.dt || 1 / 60)) / 2;
+                const rose = ride.jumpUpLaunch !== undefined && ride.jumpUpTop !== undefined ? ride.jumpUpLaunch - ride.jumpUpTop : NaN;
+                ride.jumpUpLaunch = ride.jumpUpTop = undefined;
+                this._log("Ride: the jump up fell back (feet got " + (best === undefined ? "?" : Math.round(Math.abs(best)) +
+                  (best >= 0 ? "px above" : "px short of")) + " the deck top; rose " + (Number.isFinite(rose) ? Math.round(rose) : "?") +
+                  "px of a planned " + Math.round(planned) + "px; miss " + ride.jumpUpMisses + " of 2)");
+                if (ride.jumpUpMisses >= 2) {
+                  this._giveUpJumpUp(ride, "missed jumping up onto the platform twice");
+                  return;
+                }
+              }
+              setPhase("wait");
+            }
             return;
           }
           // A gap too wide to step across while the platform is still coming:
@@ -2119,9 +2863,18 @@ export default {
           if (!canHop && (!steppable(feet, pbb.top) || gap > halfW)) return;
           walkToward(platCX);
           // Platform surface above our feet, or a wide gap it is not closing: hop on
-          if (canHop && (pbb.top < feet - 4 || gap > halfW)) pb.simulateControl("jump");
+          if (canHop && (gap > halfW || (pbb.top < feet - 4 && hopNow()))) pb.simulateControl("jump");
         } else {
-          walkToward(platCX); // steer in the air
+          // Steer onto the deck (jumping up onto one: only once the feet are
+          // above it or nothing is under its edge, never into the space
+          // under it)
+          if (!ride.jumpUp || feet <= pbb.top + 2 || pbb.bottom >= feet - 2) walkToward(platCX);
+          // How high above the deck top the feet got (for the miss log)
+          if (ride.jumpUp && ride.jumped) {
+            const above = pbb.top - feet;
+            if (ride.jumpUpBest === undefined || above > ride.jumpUpBest) ride.jumpUpBest = above;
+            if (ride.jumpUpTop === undefined || feet < ride.jumpUpTop) ride.jumpUpTop = feet;
+          }
           // A jump onto an approaching platform: hold for full height (Jump Sustain)
           if (ride.jumped && (pb.vectorY || 0) < 0) pb.simulateControl("jump");
           // Missed: fell past the deck, or into the gap beside it (a deck
@@ -2144,9 +2897,12 @@ export default {
           // to the deck, so it moves with the platform) and arrive there
           const spot = Math.min(pbb.right - halfW, Math.max(pbb.left + halfW, pbb.left + ride.stay.offsetX));
           if (Math.abs(ax - spot) <= cs * 0.2 && Math.abs(pb.vectorX || 0) < 20) {
-            // The path ends where the character stands now
+            // The path ends where the character stands now (on the deck,
+            // moving with it: _refreshDeckStep)
+            const plan = ride.waypoint.ridePlan;
+            if (plan && plan.deckUid != null) plan.offsetX = ax - pbb.left;
             ride.waypoint.x = ax;
-            ride.waypoint.y = this.instance.y;
+            ride.waypoint.y = pbb.top - cs / 2;
             this._log("Ride: arrived at the destination on the platform");
             this._ride = null;
             this._completePortal();
@@ -2178,7 +2934,16 @@ export default {
             setPhase("ride");
             return;
           }
-        } else if (onFloor && !overPlat && Math.abs(ax - ride.exitX) <= cs * 0.4) {
+        } else if (onFloor && ride.dismount && ride.exitGround - feet > cs * 0.5 &&
+                   (abb.right <= pbb.left || abb.left >= pbb.right)) {
+          // Standing on other ground above the exit (carried up by the deck
+          // onto a ledge before it could get off): end the ride, re-path from here
+          this._abortRide("ended up on a ledge above the exit");
+          return;
+        } else if (onFloor && !overPlat && Math.abs(ax - ride.exitX) <= cs * 0.4 &&
+                   Math.abs(feet - ride.exitGround) <= cs * 0.5) {
+          // At the exit: its height too, not just its x (a ledge right above
+          // the exit has the same x)
           this._ride = null;
           // Runs a Find path deferred during the ride, and marks the ride step
           // of the path done (the arrival check alone misses it for characters
@@ -2202,7 +2967,13 @@ export default {
         // Jumping off: hold for full height (Jump Sustain)
         if (ride.dismount === "jump" && !onFloor && (pb.vectorY || 0) < 0) pb.simulateControl("jump");
         if (Math.abs(ax - ride.exitX) > cs * 0.15) pb.simulateControl(dir);
-        if (canHop && onFloor && ride.exitGround < feet - 4 && pb.isByWall(dir)) pb.simulateControl("jump");
+        if (canHop && onFloor && ride.exitGround < feet - 4 && pb.isByWall(dir) && hopNow()) {
+          if (!ride.hopLogged) {
+            ride.hopLogged = true;
+            this._log("Ride: hopping up the step onto the exit (" + Math.round(feet - ride.exitGround) + "px up)");
+          }
+          pb.simulateControl("jump");
+        }
         // A miss only while falling: a jump up to a higher exit starts with
         // the feet below it (checking then cancelled every upward jump off)
         if (!onFloor && !overPlat && (pb.vectorY || 0) > 0 && feet > ride.exitGround + cs) {

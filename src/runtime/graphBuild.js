@@ -5,6 +5,16 @@ import { globalNavManager } from "./navigationManager.js";
 // and graph node query expressions.
 // Mixed into the instance class prototype — `this` is the behavior instance.
 //
+// Mixed jump strengths on one map: _startGraphBuild hands the build to the
+// most capable jumper (_preferredBuilder, ranked by _jumpRank), a stronger
+// late joiner asks for a rebuild (_needsGraphRegeneration), and characters
+// whose physics differ re-run the jump simulation with their own physics,
+// stored as one bit per kind of character on each jump edge (pathfinding.js
+// _jumpCheckNeeded / _jumpFits; kinds = rounded physics, ids per map in
+// globalNavManager.jumpClasses). Kinds already on the map get their bits in
+// a last, time-sliced build phase (_warmJumpFitsForNode); later kinds fill
+// them on first use.
+//
 // How a level change reaches the graph:
 //
 //   Something changes in the level
@@ -101,6 +111,7 @@ export default {
       portalConnections: [],
       hazardMultiplier,
       isHazard: false, // standing here would touch a hazard (Walk Only never enters)
+      inMoverPath: false, // under a moving obstacle's sweep (hazards.js; never a closest point)
       isLeftLedge,
       isRightLedge,
       isIsland,
@@ -206,6 +217,8 @@ export default {
     if (!this.graphGenerated && this._startGraphBuild()) {
       this._finishGraphBuildNow();
     }
+    // The build may have been handed to a stronger jumper (_preferredBuilder)
+    if (!this.graphGenerated) globalNavManager.finishBuildFor(this.navKey);
     // A patch requested earlier (tile edits, regions) lands before searching
     if (this.graphGenerated && this._startPendingPatch()) {
       this._finishGraphBuildNow();
@@ -248,6 +261,13 @@ export default {
     if (this.slopeMap) {
       phases.push({ label: "slope", perNode: "_connectSlopeForNode" });
     }
+    // Other kinds of character on the map: precompute which jumps they can
+    // make (they share this graph). Their map state follows this builder's.
+    this._jumpFitReps = this._collectJumpFitReps();
+    if (this._jumpFitReps.length) {
+      for (const r of this._jumpFitReps) r.inst._adoptMapStateFrom(this);
+      phases.push({ label: "jump-check (other kinds of character)", perNode: "_warmJumpFitsForNode" });
+    }
     return phases;
   },
 
@@ -255,6 +275,16 @@ export default {
    *  the phase state. Returns false when the build cannot start yet (waiting
    *  for the Pathfinding map, no obstacle map, or missing agent params). */
   _startGraphBuild() {
+    // Mixed jump strengths on one map: the graph is built for the most
+    // capable jumper, and weaker characters check each jump against their
+    // own physics at search time (pathfinding.js _jumpFits). A graph built
+    // by a weaker character would be missing jumps the others can make.
+    const builder = this._preferredBuilder();
+    if (builder && builder !== this) {
+      // Hand over the scanned map so the builder does not rescan the layout
+      if (!builder.obstacleMap && this.obstacleMap) builder._adoptMapStateFrom(this);
+      if (builder._startGraphBuild()) return false;
+    }
 
     // A rebuild replaces every node OBJECT, so goal claims keyed by the old
     // nodes are meaningless — drop them; agents re-claim on their next path.
@@ -458,14 +488,7 @@ export default {
     for (const inst of subs) {
       if (inst === this) continue;
       inst._adoptMapStateFrom(this);
-      if (!inst._physicsMismatchWarned && inst._initialized && inst.platformBehavior && this.maxJumpHeight > 0) {
-        const dh = Math.abs(this.maxJumpHeight - inst.maxJumpHeight) / this.maxJumpHeight;
-        const dd = Math.abs(this.maxJumpDistance - inst.maxJumpDistance) / Math.max(this.maxJumpDistance, 1);
-        if (dh > 0.2 || dd > 0.2) {
-          inst._physicsMismatchWarned = true;
-          inst._warn(`Jump physics differ ~${Math.round(Math.max(dh, dd) * 100)}% from the physics this map's graph was built with — paths may include jumps this character can't make (or miss ones it could). Give different movement classes their own Map Tag.`);
-        }
-      }
+      if (inst._initialized && inst._notePhysicsMismatchOnce) inst._notePhysicsMismatchOnce();
     }
   },
 
@@ -666,6 +689,103 @@ export default {
     return true;
   },
 
+  /** How capable a jumper this character is, for choosing who builds a
+   *  shared graph: double jump first, then jump height, then distance. */
+  _jumpRank() {
+    const p = this.platformProps || {};
+    return (p.isDoubleJumpEnabled ? 1e9 : 0) + (this.maxJumpHeight || 0) * 1e4 + (this.maxJumpDistance || 0);
+  },
+
+  /** The character that should build this map's shared graph: the most
+   *  capable jumper among the map's characters with a Platform behavior
+   *  (this one on a tie). Null when this instance has no Platform behavior
+   *  (a Graph Manager builds from the registered agent params instead). */
+  _preferredBuilder() {
+    if (!this.platformBehavior) return null;
+    // Worked out once per map per tick: a build that cannot start yet is
+    // retried by every character every tick
+    const tick = this.instance.runtime.tickCount;
+    const cached = globalNavManager.builderPicks.get(this.navKey);
+    if (cached && cached.tick === tick && cached.inst && cached.inst !== this &&
+        cached.rank > this._jumpRank() + 0.5) return cached.inst;
+    if (cached && cached.tick === tick) return this;
+    let best = this, bestRank = this._jumpRank();
+    for (const other of globalNavManager.subscribers.get(this.navKey) || []) {
+      if (other === this) continue;
+      if (!other._initialized && other._ensureInitialized) other._ensureInitialized();
+      if (!other.platformBehavior || !other._isNavActive()) continue;
+      const rank = other._jumpRank();
+      if (rank > bestRank + 0.5) { best = other; bestRank = rank; }
+    }
+    globalNavManager.builderPicks.set(this.navKey, { tick, inst: best, rank: bestRank });
+    return best;
+  },
+
+  /** The other kinds of character on this map whose jumps differ from this
+   *  builder's: one representative each, with its kind's bit (pathfinding.js
+   *  _jumpFits). Each gets this map's state, so its own flight check runs
+   *  against this graph. Walk Only characters never jump and are left out. */
+  _collectJumpFitReps() {
+    const reps = [];
+    const mine = this._physicsSignature();
+    const seen = new Set();
+    for (const other of globalNavManager.subscribers.get(this.navKey) || []) {
+      if (other === this || !other._initialized || !other.platformBehavior) continue;
+      if (other.pathStrategy === "walk_only" || other._physicsMatch(mine)) continue;
+      const id = globalNavManager.jumpClassId(this.navKey, other._jumpClassKey());
+      if (id >= 31 || seen.has(id)) continue;
+      seen.add(id);
+      reps.push({ inst: other, bit: 1 << id });
+    }
+    return reps;
+  },
+
+  /** Build phase for one node: works out, for each other kind of character
+   *  on the map, whether it can make each of this node's jumps, and stores
+   *  the answer as bits on the edge. Spreads over the time-sliced build what
+   *  would otherwise be done by that kind's first searches, all at once. */
+  _warmJumpFitsForNode(node) {
+    const reps = this._jumpFitReps;
+    if (!reps || reps.length === 0) return 0;
+    let count = 0;
+    for (const conn of node.connections) {
+      if (conn.action !== "jump" && conn.action !== "coyote_jump") continue;
+      for (const r of reps) {
+        if (conn.fitKnown & r.bit) continue;
+        let ok = false;
+        try { ok = r.inst._simulateJumpFit(conn, node, conn.target); } catch (e) { continue; }
+        conn.fitKnown |= r.bit;
+        if (ok) conn.fitOk |= r.bit;
+        count++;
+      }
+    }
+    return count;
+  },
+
+  /** Logs once how this character's physics compare with the physics this
+   *  map's graph was built with. Weaker jumps are handled (each jump is
+   *  checked against this character's own physics); a different size,
+   *  gravity or speed changes falls and walkable space too, which only a
+   *  Map Tag of its own fixes. */
+  _notePhysicsMismatchOnce() {
+    if (this._physicsMismatchWarned || !this.platformBehavior) return;
+    const built = globalNavManager.graphBuildParams.get(this.navKey);
+    if (!built || this._physicsMatch(built)) return;
+    this._physicsMismatchWarned = true;
+    const p = this.platformProps || {};
+    const rel = (a, b) => Math.abs((a || 0) - (b || 0)) / Math.max(Math.abs(b || 0), 1);
+    const body = Math.abs((this.characterHeight || 0) - (built[5] || 0)) > 2 ||
+      Math.abs((this.characterWidth || 0) - (built[6] || 0)) > 2;
+    if (body || rel(p.gravity, built[9]) > 0.1 || rel(p.maxSpeed, built[10]) > 0.1) {
+      this._warn("Size, gravity or max speed differ from the character this map's graph was built with. " +
+        "Jumps are checked against this character's own physics, but falls and walkable space follow the builder's. " +
+        "Give characters that differ like this their own Map Tag.");
+    } else {
+      this._log("Jump physics differ from the character this map's graph was built with: " +
+        "each jump is checked against this character's own physics");
+    }
+  },
+
   /** The physics a graph build depends on (jumps, falls, size, coyote time). */
   _physicsSignature() {
     const p = this.platformProps || {};
@@ -810,6 +930,7 @@ export default {
               action: "jump",
               cost: distance * this.JUMP_COST,
               peakHeight,
+              fitKnown: 0, fitOk: 0, // per kind of character (_jumpFits)
             });
             count++;
           } else if (dist >= 3) {
@@ -829,6 +950,7 @@ export default {
                 cost: distance * this.JUMP_COST * 1.25,
                 peakHeight: momPeak,
                 requiresMomentum: true,
+                fitKnown: 0, fitOk: 0,
               });
               count++;
             }
@@ -877,6 +999,7 @@ export default {
                 cost: distance * this.JUMP_COST * 1.3,
                 requiresDoubleJump: true,
                 peakHeight: dblPeakHeight,
+                fitKnown: 0, fitOk: 0,
               });
               count++;
             }
@@ -960,6 +1083,7 @@ export default {
               target,
               action: "coyote_jump",
               cost: distance * this.COYOTE_JUMP_COST,
+              fitKnown: 0, fitOk: 0,
             });
             count++;
           }
