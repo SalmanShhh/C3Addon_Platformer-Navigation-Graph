@@ -170,6 +170,21 @@
               }
             }
           },
+          "AddHazardTag": {
+            "list-name": "Add hazard tag",
+            "display-text": "{my}: Add hazard tag {0} [Severity: {1}]",
+            "description": "Turn every object with an instance tag into a hazard, automatically. Objects given the tag or created later become hazards too, and an object that loses the tag stops being one. Each hazard matches its object's collision shape, like 'Add hazard from object'. Adding the same tag again changes its severity.",
+            "params": {
+              "tag": {
+                "name": "Tag",
+                "desc": "The instance tag to look for, as set in the object's Tags property or with 'Set instance tags'."
+              },
+              "severity": {
+                "name": "Severity",
+                "desc": "The hazard severity. Higher values are more dangerous."
+              }
+            }
+          },
           "ClearHazards": {
             "list-name": "Clear hazards",
             "display-text": "{my}: Clear {0} hazards",
@@ -177,7 +192,7 @@
             "params": {
               "which": {
                 "name": "Which",
-                "desc": "Areas: every hazard added with an action, including those from objects. Tiles: tile severities only. From objects: only hazards that follow objects. Everything: all of them.",
+                "desc": "Areas: every hazard added with an action, including those from objects and hazard tags (the tags are forgotten too). Tiles: tile severities only. From objects: only hazards that follow objects, including hazard tags (forgotten too). Everything: all of them.",
                 "items": {
                   "shapes": "Areas",
                   "tiles": "Tiles",
@@ -206,6 +221,17 @@
               "object": {
                 "name": "Object",
                 "desc": "The objects whose hazards to remove. Every picked instance is cleared."
+              }
+            }
+          },
+          "RemoveHazardTag": {
+            "list-name": "Remove hazard tag",
+            "display-text": "{my}: Remove hazard tag {0}",
+            "description": "Stop turning objects with an instance tag into hazards, and remove the hazards it added. Hazards added with 'Add hazard from object' stay.",
+            "params": {
+              "tag": {
+                "name": "Tag",
+                "desc": "The instance tag added with 'Add hazard tag'."
               }
             }
           },

@@ -63,7 +63,7 @@ export default {
       }
     }
 
-    this.nodeIndexArray = Array.from(graph.values());
+    graph.nodeList = Array.from(graph.values());
     this._log(`Generated ${nodeCount} nodes`);
   },
 
@@ -118,6 +118,8 @@ export default {
       isSlope,
       slopeDirection,
       isOnJumpThru,
+      crowdSearch: 0,
+      crowdCost: 1,
       gScore: Infinity,
       hScore: Infinity,
       fScore: Infinity,
@@ -353,7 +355,7 @@ export default {
     const stepStart = performance.now();
     const deadline = stepStart + budgetMs;
     build.ticks++;
-    const nodes = build.nodes || this.nodeIndexArray;
+    const nodes = build.nodes || this._nodeList();
 
     while (build.phaseIndex < build.phases.length) {
       const phase = build.phases[build.phaseIndex];
@@ -670,7 +672,7 @@ export default {
     }
     const affected = Array.from(affectedSet);
     for (const node of affected) node.connections = [];
-    this.nodeIndexArray = Array.from(graph.values());
+    graph.nodeList = Array.from(graph.values());
 
     for (const inst of globalNavManager.subscribers.get(navKey) || []) inst.graphGenerated = false;
     this._graphBuild = {
@@ -1762,38 +1764,53 @@ export default {
   // GRAPH DATA - Node Iteration Expressions (by index)
   // ============================================================================
 
+  /** Flat node array behind the by-index expressions and the build phases.
+   *  Kept on the shared graph itself: every character of the map must see the
+   *  same list, not only the one that built the graph. Rebuilt by whoever
+   *  changes the graph; the size check covers a graph that was replaced. */
+  _nodeList() {
+    const graph = this._getNavigationGraph();
+    if (!graph.nodeList || graph.nodeList.length !== graph.size) graph.nodeList = Array.from(graph.values());
+    return graph.nodeList;
+  },
+
   /** Returns the world X position of the node at the given index in the flat node array. Returns -1 if out of bounds. */
   aceGetNodeAtIndexX(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].x
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].x
       : -1;
   },
 
   /** Returns the world Y position of the node at the given index in the flat node array. Returns -1 if out of bounds. */
   aceGetNodeAtIndexY(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].y
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].y
       : -1;
   },
 
   /** Returns the grid X coordinate of the node at the given index. Returns -1 if out of bounds. */
   aceGetNodeAtIndexGridX(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].gx
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].gx
       : -1;
   },
 
   /** Returns the grid Y coordinate of the node at the given index. Returns -1 if out of bounds. */
   aceGetNodeAtIndexGridY(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].gy
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].gy
       : -1;
   },
 
   /** Returns 1 if the node at the given index is a left ledge, 0 otherwise. */
   aceGetNodeAtIndexIsLeftLedge(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].isLeftLedge
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].isLeftLedge
         ? 1
         : 0
       : 0;
@@ -1801,8 +1818,9 @@ export default {
 
   /** Returns 1 if the node at the given index is a right ledge, 0 otherwise. */
   aceGetNodeAtIndexIsRightLedge(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].isRightLedge
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].isRightLedge
         ? 1
         : 0
       : 0;
@@ -1810,8 +1828,9 @@ export default {
 
   /** Returns 1 if the node at the given index is on a slope, 0 otherwise. */
   aceGetNodeAtIndexIsSlope(index) {
-    return index >= 0 && index < this.nodeIndexArray.length
-      ? this.nodeIndexArray[index].isSlope
+    const list = this._nodeList();
+    return index >= 0 && index < list.length
+      ? list[index].isSlope
         ? 1
         : 0
       : 0;
@@ -1819,8 +1838,9 @@ export default {
 
   /** Returns the total number of connections for the node at the given index. */
   aceGetNodeAtIndexConnectionCount(index) {
-    if (index < 0 || index >= this.nodeIndexArray.length) return 0;
-    const n = this.nodeIndexArray[index];
+    const list = this._nodeList();
+    if (index < 0 || index >= list.length) return 0;
+    const n = list[index];
     return n.connections.length + n.portalConnections.length;
   },
 

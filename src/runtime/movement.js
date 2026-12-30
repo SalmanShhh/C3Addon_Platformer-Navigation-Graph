@@ -16,6 +16,33 @@ import { globalNavManager } from "./navigationManager.js";
 //     speed (scales the Platform max speed only while walking a patrol), and
 //     resume after (_patrolMemory, restarted by _tickPatrolResume).
 export default {
+  /** Whether the character stands on something. The Platform behavior runs a
+   *  collision test for every read of isOnFloor, and one tick asks several
+   *  times, which made it the largest single cost of a walking crowd. So the
+   *  answer is kept for the rest of this character's own tick, while nothing
+   *  it depends on changed: position and vertical speed are compared, and
+   *  anything else that could change it (events run by a trigger, a fall
+   *  through) resets _floorTick. Outside _tick (_floorTick 0, e.g. in an
+   *  action) it is always read afresh. Use this instead of isOnFloor.
+   *  A platform moved between the Platform behavior's tick and ours (Tween)
+   *  has already shifted out from under the feet or a few pixels into them,
+   *  and isOnFloor is false all the way up: _onShiftedDeck covers that. */
+  _onFloor() {
+    const pb = this.platformBehavior;
+    if (!pb) return false;
+    if (!this._floorTick) return pb.isOnFloor || (pb.vectorY === 0 && this._onShiftedDeck());
+    const me = this.instance;
+    const x = me.x, y = me.y, vy = pb.vectorY;
+    if (this._floorRead !== this._floorTick || x !== this._floorX || y !== this._floorY || vy !== this._floorVy) {
+      this._floorRead = this._floorTick;
+      this._floorX = x;
+      this._floorY = y;
+      this._floorVy = vy;
+      this._floorIs = pb.isOnFloor || (vy === 0 && this._onShiftedDeck());
+    }
+    return this._floorIs;
+  },
+
   /** Main path-following loop: checks waypoint arrival, handles stuck detection, converts actions, and dispatches movement. */
   _followPath(dt) {
     if (this.currentWaypoint >= this.currentPath.length) {
@@ -24,7 +51,7 @@ export default {
       if (lastWp && this.autoControl && this.platformBehavior) {
         try {
           // Wait for landing before centering or completing
-          if (!this.platformBehavior.isOnFloor) {
+          if (!this._onFloor()) {
             return;
           }
           const distToCenter = Math.abs(this.instance.x - lastWp.x);
@@ -77,7 +104,7 @@ export default {
       (waypoint.action.includes("fall") || waypoint.action.includes("jump"))
     ) {
       try {
-        const airborne = !this.platformBehavior.isOnFloor;
+        const airborne = !this._onFloor();
         if (airborne && !(this._arcTraceState & 1)) {
           this._arcTraceState |= 1;
           this._log(
@@ -108,7 +135,7 @@ export default {
       waypoint.action.includes("fall");
     if (isAirWaypoint && this.platformBehavior) {
       try {
-        if (!this.platformBehavior.isOnFloor) {
+        if (!this._onFloor()) {
           this._wpWasAirborne = true;
         } else if (this._wpWasAirborne) {
           this._wpWasAirborne = false;
@@ -151,7 +178,7 @@ export default {
     // Only bypass when isOnFloor — the character is actually standing on the slope.
     let dist;
     const dy = Math.abs(this.instance.y - waypoint.y);
-    const isOnFloor = this.platformBehavior && this.platformBehavior.isOnFloor;
+    const isOnFloor = this.platformBehavior && this._onFloor();
     const isGroundArrival = waypoint.action.includes("walk") || waypoint.action.includes("fall") ||
       (waypoint.action === "jump" && isOnFloor);
     const isSlopeTarget = waypoint.node && waypoint.node.isSlope;
@@ -214,7 +241,7 @@ export default {
           nextWp.action === "fall_left" || nextWp.action === "fall_right" ||
           nextWp.action === "fall_through";
         try {
-          if (nextNeedsGround && !this.platformBehavior.isOnFloor) {
+          if (nextNeedsGround && !this._onFloor()) {
             // Close to waypoint but still airborne — wait for landing before advancing
             return;
           }
@@ -259,7 +286,7 @@ export default {
         this._driftFromPath(waypoint) > expectedMaxDist &&
         isGroundAction &&
         this.platformBehavior &&
-        this.platformBehavior.isOnFloor
+        this._onFloor()
       ) {
         this._rePath();
         return;
@@ -271,7 +298,7 @@ export default {
 
       // Convert jump to fall when the target is below, character is on the floor,
       // and not on an island. Only when grounded — mid-air conversion disrupts the jump arc.
-      if (effectiveAction === "jump" && !waypoint.requiresMomentum && this.platformBehavior.isOnFloor && waypoint.y > this.instance.y + this.cellSize * 0.3) {
+      if (effectiveAction === "jump" && !waypoint.requiresMomentum && this._onFloor() && waypoint.y > this.instance.y + this.cellSize * 0.3) {
         const prevWpIdx = this.currentWaypoint - 1;
         const prevWp = prevWpIdx >= 0 ? this.currentPath[prevWpIdx] : null;
         const prevNode = prevWp ? prevWp.node : null;
@@ -301,7 +328,7 @@ export default {
         (effectiveAction === "jump" || effectiveAction === "coyote_jump" ||
          effectiveAction === "fall" || effectiveAction === "fall_left" ||
          effectiveAction === "fall_right") &&
-        this.platformBehavior?.isOnFloor
+        this._onFloor()
       ) {
         const yDist = Math.abs(this.instance.y - waypoint.y);
         if (yDist < this.cellSize * 0.75) {
@@ -423,8 +450,9 @@ export default {
 
   /** Simulates pressing "down" to fall through a jump-thru platform. */
   _executeFallThrough(targetX, targetY) {
-    if (this.platformBehavior.isOnFloor) {
+    if (this._onFloor()) {
       this.platformBehavior.fallThrough();
+      this._floorTick = 0; // may leave the platform it stands on
       if (targetX < this.instance.x) {
         this.platformBehavior.simulateControl("left");
       } else if (targetX > this.instance.x) {
@@ -455,7 +483,7 @@ export default {
       try {
         if (
           this.platformBehavior.isByWall(wallSide) &&
-          this.platformBehavior.isOnFloor
+          this._onFloor()
         ) {
           // Check if character still has room to move within this tile toward the target
           const halfCell = this.cellSize / 2;
@@ -506,7 +534,7 @@ export default {
       // Strict positioning: edge-align before diagonal falls
       if (this.currentPathStrict && (action === "fall_left" || action === "fall_right")) {
         try {
-          if (this.platformBehavior.isOnFloor) {
+          if (this._onFloor()) {
             const prevIdx = this.currentWaypoint - 1;
             const prevWp = prevIdx >= 0 ? this.currentPath[prevIdx] : null;
             if (prevWp && prevWp.node) {
@@ -524,7 +552,7 @@ export default {
           }
         } catch (e) {}
       }
-      this._handleFallAction(targetX);
+      this._handleFallAction(targetX, action);
       return;
     }
   },
@@ -547,7 +575,7 @@ export default {
     try {
       // Cheapest test first: a character that is still moving is not blocked,
       // so the wall query (a collision test) only runs once it has stopped.
-      blocked = Math.abs(pb.vectorX) < 1 && pb.isOnFloor && pb.isByWall(direction) &&
+      blocked = Math.abs(pb.vectorX) < 1 && this._onFloor() && pb.isByWall(direction) &&
         !this._staticWallAhead(direction);
     } catch (e) {}
     if (!blocked) {
@@ -637,7 +665,7 @@ export default {
 
     // Strict positioning: cap speed when approaching a ledge before a departure action.
     // Only applies when grounded — mid-air speed capping is counterproductive (e.g. after micro-jumps).
-    if (this.currentPathStrict && this.platformBehavior.isOnFloor && waypoint && waypoint.node) {
+    if (this.currentPathStrict && this._onFloor() && waypoint && waypoint.node) {
       const node = waypoint.node;
       if (node.isLeftLedge || node.isRightLedge || node.isIsland) {
         const nextIdx = this.currentWaypoint + 1;
@@ -663,7 +691,7 @@ export default {
       const roundedX = Math.round(this.instance.x * 10);
       if (roundedX === this._walkStuckX) {
         this._walkStuckCount++;
-        if (this._walkStuckCount >= 5 && this.platformBehavior.isOnFloor) {
+        if (this._walkStuckCount >= 5 && this._onFloor()) {
           this.platformBehavior.simulateControl("jump");
           this._walkStuckCount = 0;
         }
@@ -710,7 +738,7 @@ export default {
       // Without this, the character launches from wherever it landed (possibly
       // off-center), causing the first vertical phase to pass through different
       // grid cells than _canDoubleJump() validated — hitting ceilings.
-      if (this.doubleJumpPhase === 0 && this.platformBehavior.isOnFloor) {
+      if (this.doubleJumpPhase === 0 && this._onFloor()) {
         const prevIdx = this.currentWaypoint - 1;
         const prevWp = prevIdx >= 0 ? this.currentPath[prevIdx] : null;
         if (prevWp && prevWp.node) {
@@ -767,7 +795,7 @@ export default {
           }
           this._doubleJumpLastY = this.instance.y;
           // If character fell back to floor, first jump failed entirely — repath
-          if (this.platformBehavior.isOnFloor && !this.platformBehavior.isJumping) {
+          if (this._onFloor() && !this.platformBehavior.isJumping) {
             this._warn(`Double jump: back on floor before second jump — repathing`);
             this.doubleJumpPhase = 0;
             this._rePath();
@@ -835,7 +863,7 @@ export default {
       // after the second jump, the double jump is complete (success or fail).
       // Normal waypoint arrival handles success; this catches failures where
       // the character landed but didn't reach the target.
-      if (this.doubleJumpPhase >= 3 && this.platformBehavior.isOnFloor && !this.platformBehavior.isJumping) {
+      if (this.doubleJumpPhase >= 3 && this._onFloor() && !this.platformBehavior.isJumping) {
         this.doubleJumpPhase = 0;
         this.departureCommitted = false;
         // Don't repath here — let normal waypoint arrival check handle it.
@@ -850,7 +878,7 @@ export default {
     // Detect if the character has fallen off the expected launch platform.
     // After reaching a walk waypoint, momentum can carry the character past the
     // edge, landing on a lower platform. Jumping from here is futile — repath.
-    if (this.platformBehavior.isOnFloor) {
+    if (this._onFloor()) {
       const prevIdx = this.currentWaypoint - 1;
       const prevWp = prevIdx >= 0 ? this.currentPath[prevIdx] : null;
       if (prevWp && prevWp.node) {
@@ -869,7 +897,7 @@ export default {
     // what a player does on a small stone: back up across the launch tile,
     // sprint toward the gap, and leap from the edge (~24px of runway reaches
     // ~0.8 maxSpeed, matching _canJump's momentum launch model).
-    if (waypoint && waypoint.requiresMomentum && this.platformBehavior.isOnFloor) {
+    if (waypoint && waypoint.requiresMomentum && this._onFloor()) {
       const prevIdx = this.currentWaypoint - 1;
       const prevWp = prevIdx >= 0 ? this.currentPath[prevIdx] : null;
       const baseX = prevWp && prevWp.node ? prevWp.node.x : this.instance.x;
@@ -907,7 +935,7 @@ export default {
     // node has a ledge on that side (overhang scenario), walk to the platform edge
     // to get horizontal clearance before jumping.
     // Otherwise, centre within the current tile for an optimal arc start position.
-    if (this.platformBehavior.isOnFloor) {
+    if (this._onFloor()) {
       const prevIdx = this.currentWaypoint - 1;
       const prevWp = prevIdx >= 0 ? this.currentPath[prevIdx] : null;
       if (prevWp && prevWp.node) {
@@ -973,7 +1001,7 @@ export default {
     if (!isVerticalJump) {
       const dir = targetX < this.instance.x ? "left" : "right";
       let airborne = false;
-      try { airborne = !this.platformBehavior.isOnFloor; } catch (e) {}
+      try { airborne = !this._onFloor(); } catch (e) {}
       if (!airborne) {
         // Launch frame(s): full input for maximum departure speed.
         this.platformBehavior.simulateControl(dir);
@@ -992,7 +1020,7 @@ export default {
     }
 
     try {
-      if (this.platformBehavior.isOnFloor) {
+      if (this._onFloor()) {
         this.platformBehavior.simulateControl("jump");
         this.isHoldingJump = true;
         this.jumpHoldTimer = 0;
@@ -1027,7 +1055,7 @@ export default {
     const isVerticalJump = xDist < this.cellSize * 0.5;
 
     // Strict positioning: edge-align before stepping off for coyote jump
-    if (this.currentPathStrict && this.platformBehavior.isOnFloor) {
+    if (this.currentPathStrict && this._onFloor()) {
       const prevIdx = this.currentWaypoint - 1;
       const prevWp = prevIdx >= 0 ? this.currentPath[prevIdx] : null;
       if (prevWp && prevWp.node) {
@@ -1060,9 +1088,9 @@ export default {
     }
 
     try {
-      if (!this.platformBehavior.isOnFloor && this.coyoteTimer > 0) {
+      if (!this._onFloor() && this.coyoteTimer > 0) {
         this.coyoteJumpPending = true;
-      } else if (this.platformBehavior.isOnFloor) {
+      } else if (this._onFloor()) {
         const dir = targetX < this.instance.x ? "left" : "right";
         if (!isVerticalJump) {
           this.platformBehavior.simulateControl(dir);
@@ -1073,7 +1101,7 @@ export default {
 
   /** Handles fall/fall_left/fall_right by applying directional input to drift toward the landing target.
    *  Uses deceleration-based braking to avoid overshooting the target X. */
-  _handleFallAction(targetX) {
+  _handleFallAction(targetX, action) {
     // Horizontal braking must use the horizontal velocity ONLY. The Platform
     // behavior's .speed is the overall velocity magnitude, so mid-fall the
     // vertical component (up to maxFallSpeed) inflated the stopping distance
@@ -1086,8 +1114,21 @@ export default {
     const stoppingDist = (speed * speed) / (2 * decel);
 
     let onFloor = false;
-    try { onFloor = this.platformBehavior.isOnFloor; } catch (e) {}
+    try { onFloor = this._onFloor(); } catch (e) {}
     const dir = targetX < this.instance.x ? "left" : "right";
+
+    // Over the landing X (or past it) but still standing on the ledge: a body
+    // wider than a tile keeps half of itself on the ledge there. Steering to
+    // the landing X would hold it on the ledge for good, so keep walking the
+    // way the fall goes until the floor is left behind.
+    const fallDir = action === "fall_right" ? "right" : action === "fall_left" ? "left" : null;
+    if (onFloor && fallDir && (distToTarget <= this.cellSize * 0.2 || dir !== fallDir)) {
+      const wp = this.currentPath[this.currentWaypoint];
+      if (wp && this.instance.getBoundingBox().bottom < wp.y - this.cellSize * 0.25) {
+        this.platformBehavior.simulateControl(fallDir);
+        return;
+      }
+    }
 
     if (distToTarget > this.cellSize * 0.2) {
       if (distToTarget > stoppingDist + this.cellSize * 0.1) {
@@ -1122,7 +1163,7 @@ export default {
     if (this.coyoteTime <= 0) return;
 
     try {
-      const isOnFloor = this.platformBehavior.isOnFloor;
+      const isOnFloor = this._onFloor();
       const isJumping = this.platformBehavior.isJumping;
       const isFalling = this.platformBehavior.isFalling;
 
@@ -1149,7 +1190,7 @@ export default {
     this._ensureInitialized(); // acquires the Platform behavior pre-first-tick
     if (!this.platformBehavior) return;
 
-    const onFloor = this.platformBehavior.isOnFloor;
+    const onFloor = this._onFloor();
     const canDoubleJump = !onFloor && this.platformProps.isDoubleJumpEnabled;
 
     // Must be on the floor OR able to double jump
@@ -1544,7 +1585,7 @@ export default {
   _updatePatrol(dt) {
     if (!this.platformBehavior) return;
     try {
-      if (!this.platformBehavior.isOnFloor) return; // knocked airborne: wait
+      if (!this._onFloor()) return; // knocked airborne: wait
 
       // Landed on a different platform (knockback, fall): re-anchor there.
       if (Math.abs(this.instance.y - this._patrolY) > this.cellSize * 1.5) {
@@ -1752,7 +1793,10 @@ export default {
   },
 
   /** Patrol: true when another character on the same map stands in the way,
-   *  just ahead at the same height. Both of two patrollers meeting head-on
+   *  just ahead at the same height: near enough that braking from here would
+   *  end next to it (the braking distance of both when they walk toward each
+   *  other, so neither slides into the other; none for one walking ahead at
+   *  the same speed). Both of two patrollers meeting head-on
    *  turn around. A short cooldown stops repeated turns while they separate. */
   _patrolBlockedByAgent(dir) {
     if (this._patrolBumpCooldown > 0) return false;
@@ -1761,19 +1805,26 @@ export default {
     const cs = this.cellSize;
     const me = this.instance;
     let mb = null;
+    // Distance a character needs to stop, + when walking toward dir
+    const stopping = (inst) => {
+      const v = (inst.platformBehavior ? inst.platformBehavior.vectorX : inst.estimatedVelocityX) || 0;
+      return ((v * Math.abs(v)) / (2 * (inst.platformProps?.deceleration || 1500))) * dir;
+    };
+    const myStop = Math.max(0, stopping(this));
+    const range = cs * 4 + myStop * 2;
     const grid = globalNavManager.getAgentGrid(this.navKey, cs, me.runtime);
-    for (const { item: other } of grid.query(me.x, me.y, cs * 4)) {
+    for (const { item: other } of grid.query(me.x, me.y, range)) {
       if (other === this || !other.instance || !other._isNavActive()) continue;
       const o = other.instance;
       const dx = o.x - me.x;
       // Cheap reject before touching bounding boxes
-      if (dx * dir <= 0 || Math.abs(dx) > cs * 4 || Math.abs(o.y - me.y) > cs * 4) continue;
+      if (dx * dir <= 0 || Math.abs(dx) > range || Math.abs(o.y - me.y) > cs * 4) continue;
       let ob;
       try { ob = o.getBoundingBox(); } catch (e) { continue; }
       if (!mb) mb = me.getBoundingBox();
       if (ob.bottom <= mb.top || ob.top >= mb.bottom) continue; // different height
       const gap = dir > 0 ? ob.left - mb.right : mb.left - ob.right;
-      if (gap <= cs * 0.25) return true;
+      if (gap <= cs * 0.25 + Math.max(0, myStop - stopping(other))) return true;
     }
     return false;
   },
@@ -1830,7 +1881,7 @@ export default {
     }
 
     try {
-      if (!this.platformBehavior.isOnFloor) return;
+      if (!this._onFloor()) return;
       const navKey = this._getNavKey();
       const subs = globalNavManager.subscribers.get(navKey);
       if (!subs || subs.size < 2) return;

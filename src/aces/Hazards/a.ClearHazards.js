@@ -6,7 +6,7 @@ export const config = {
     {
       id: "which",
       name: "Which",
-      desc: "Areas: every hazard added with an action, including those from objects. Tiles: tile severities only. From objects: only hazards that follow objects. Everything: all of them.",
+      desc: "Areas: every hazard added with an action, including those from objects and hazard tags (the tags are forgotten too). Tiles: tile severities only. From objects: only hazards that follow objects, including hazard tags (forgotten too). Everything: all of them.",
       type: "combo",
       initialValue: "everything",
       items: [

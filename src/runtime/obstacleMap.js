@@ -322,7 +322,7 @@ export default {
       }
       graph.set(this.gridKey(n.gx, n.gy), n);
     }
-    if (dropped) this.nodeIndexArray = Array.from(graph.values());
+    if (dropped) graph.nodeList = Array.from(graph.values());
 
     // 3. Every cached cell co-ordinate
     const shift = (r) => ({ x: r.x + dx, y: r.y + dy, w: r.w, h: r.h });
@@ -567,7 +567,7 @@ export default {
       const behaviors = inst.behaviors;
       let found = !!behaviors[typeName];
       if (!found) {
-        for (const bKey in behaviors) {
+        for (const bKey of Object.getOwnPropertyNames(behaviors)) {
           if (behaviors[bKey]?.behaviorType?.name === typeName) { found = true; break; }
         }
       }
@@ -631,6 +631,7 @@ export default {
     this.obstacleMap = new Uint8Array(cellCount);
     this.obstacleMapSource = "custom";
     this.slopeMap = null;
+    this._applyPendingTileHazards();
     this._markMapChanged();
     this._trigger("OnObstacleMapCreated");
   },
@@ -673,6 +674,7 @@ export default {
     this.slopeMap = null;
     this.obstacleMapSource = "collision";
     this._log(`Built obstacle map: ${gw}x${gh} cells (${gw * gh}) from (${originX}, ${originY})`);
+    this._applyPendingTileHazards();
     this._trigger("OnObstacleMapCreated");
   },
 
@@ -1224,6 +1226,7 @@ export default {
       if (!job.rule) this._setScanRule({ allSolids: true, width, height, scans: [] });
       this._applySlopeRules();
       this._log(`Obstacle map rebuilt (time-sliced): ${gw}x${gh} cells, ${t.count} obstacle + ${t.slopeCount} slope cells, ${job.workMs.toFixed(2)}ms over ${job.ticks} tick(s)${t.moverCount ? `, ${t.moverCount} moving object(s) left out` : ""}`);
+      this._applyPendingTileHazards();
       this._trigger("OnObstacleMapCreated");
       this._markMapChanged();
       // Obstacles that changed while this job ran are not in its snapshot
@@ -1344,6 +1347,7 @@ export default {
       if (data.hazardMap) {
         this.hazardMap = new Float32Array(data.hazardMap);
       }
+      this._applyPendingTileHazards();
       this._markMapChanged();
     } catch (e) {
       this._error("Error loading obstacle map from JSON:", e);
@@ -1614,7 +1618,26 @@ export default {
 
   // -----------------------------------------------------------------------
 
+  /** Set tile hazard severity. Before the map exists (On start of layout with
+   *  Auto-Build, or before a Create / Build action), the tile is remembered
+   *  per map and written as soon as a map is created
+   *  (_applyPendingTileHazards). */
   aceSetTileHazard(gx, gy, severity) {
+    gx = Math.floor(gx);
+    gy = Math.floor(gy);
+    if (!this.obstacleMap) {
+      const navKey = this._getNavKey();
+      if (navKey === null) return;
+      // Another character may already hold the map this one has not received yet
+      for (const other of globalNavManager.subscribers.get(navKey) || []) {
+        if (other !== this && other.obstacleMap) { this._adoptMapStateFrom(other); break; }
+      }
+      if (!this.obstacleMap) {
+        globalNavManager._getMapStore(globalNavManager.pendingTileHazards, navKey)
+          .set(gx + "," + gy, [gx, gy, severity]);
+        return;
+      }
+    }
     if (
       gx < 0 ||
       gx >= this.gridWidth ||
@@ -1631,6 +1654,18 @@ export default {
     this._markHazardCostsDirty();
   },
 
+  /** Writes the tile hazards set before this map existed. Called by everything
+   *  that creates a map, before its triggers. */
+  _applyPendingTileHazards() {
+    const navKey = this._getNavKey();
+    const pending = navKey !== null ? globalNavManager.pendingTileHazards.get(navKey) : null;
+    if (!pending) return;
+    globalNavManager.pendingTileHazards.delete(navKey);
+    // Left over from a cleared map of another size: its rows no longer line up
+    if (this.hazardMap && this.hazardMap.length !== this.gridWidth * this.gridHeight) this.hazardMap = null;
+    for (const [gx, gy, severity] of pending.values()) this.aceSetTileHazard(gx, gy, severity);
+  },
+
   /** Clears every slope marking (tiles revert to whatever the obstacle map says)
    *  and marks the graph dirty. */
   aceClearAllSlopes() {
@@ -1644,6 +1679,8 @@ export default {
   /** Resets all tile hazard severities to 0 (circle/rect hazards are separate). */
   aceClearAllHazardTiles() {
     if (this.hazardMap) this.hazardMap.fill(0);
+    const navKey = this._getNavKey();
+    if (navKey !== null) globalNavManager.pendingTileHazards.delete(navKey);
     this._markHazardCostsDirty();
   },
 

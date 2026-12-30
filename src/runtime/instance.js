@@ -298,7 +298,13 @@ export default function (parentClass) {
 
       this.events = {};
 
-      this.nodeIndexArray = [];
+      // On-floor answer reused within one tick (movement.js _onFloor)
+      this._floorTick = 0;
+      this._floorRead = 0;
+      this._floorX = 0;
+      this._floorY = 0;
+      this._floorVy = 0;
+      this._floorIs = false;
 
       this.WALK_COST = 1.0;
       this.JUMP_COST = 1.5;
@@ -443,6 +449,10 @@ export default function (parentClass) {
       // Refresh tracked (object-following) hazards, then re-bake stale hazard
       // costs. Both are once per map per tick regardless of instance count —
       // the stamps/flags are per map and the first instance does the work.
+      // Objects tagged, untagged or created since the last look become (or
+      // stop being) hazards first (hazard tags; once per map, a few times a
+      // second), so new ones are followed this same tick
+      this._scanHazardTagsIfOwner(false);
       this._updateTrackedHazardsIfOwner();
       // Object-based portals follow their objects (once per map per tick)
       this._updateTrackedPortalsIfOwner();
@@ -459,6 +469,9 @@ export default function (parentClass) {
         return;
       }
 
+      // From here to the end of the tick one on-floor answer is reused (_onFloor)
+      this._floorTick = this.instance.runtime.tickCount + 1;
+
       if (this.platformBehavior) {
         this._updateCoyoteTime(dt);
       }
@@ -474,7 +487,7 @@ export default function (parentClass) {
         if (this._jumpTowardGrace > 0) {
           this._jumpTowardGrace -= dt;
         }
-        const hasLanded = this._jumpTowardGrace <= 0 && this.platformBehavior.isOnFloor;
+        const hasLanded = this._jumpTowardGrace <= 0 && this._onFloor();
         if (hasLanded) {
           this._jumpTowardActive = false;
         } else {
@@ -527,11 +540,11 @@ export default function (parentClass) {
       this.estimatedVelocityX =
         (this.instance.x - this.lastInstanceX) / Math.max(dt, 0.001);
       this.lastInstanceX = this.instance.x;
+      this._floorTick = 0;
     }
 
     /** Instance destruction: cancels any in-progress graph build, removes queued
-     *  path requests, unsubscribes from the shared graph, and restores the
-     *  Platform behavior if destroyed mid portal traversal. */
+     *  path requests, and unsubscribes from the shared graph. */
     _release() {
       super._release();
       this._cancelGraphBuild();
@@ -542,9 +555,10 @@ export default function (parentClass) {
       // Portal/hazard records are per map: unsubscribe drops them only when
       // this was the map's last instance, so one destroyed character no
       // longer takes the whole map's portals and hazards with it.
-      if (this.portalState === "traversing" && this.platformBehavior) {
-        this.platformBehavior.isEnabled = this.platformWasEnabled;
-      }
+      // The Platform behavior is NOT switched back on here, even mid portal
+      // traversal: it is being destroyed with this instance, and enabling it
+      // makes it tick on a destroyed object, which throws and freezes the
+      // game (e.g. going to another layout while riding an elevator).
       this.portalState = "none";
       this._ride = null;
     }
@@ -638,6 +652,11 @@ export default function (parentClass) {
         // initializing: saving must not subscribe as a side effect), so the
         // records survive no matter which instances exist at load time.
         hazards: Array.from(this._peekMapStore(globalNavManager.sharedHazards)?.values() || []),
+        // Registered hazard tags ([tag, severity] pairs; missing in saves made
+        // before 1.2.0.0, which then load with none)
+        hazardTags: Array.from(this._peekMapStore(globalNavManager.hazardTags)?.entries() || []),
+        // Tile hazards still waiting for the map (missing in older saves)
+        pendingTileHazards: Array.from(this._peekMapStore(globalNavManager.pendingTileHazards)?.values() || []),
         lastHazardId: this.lastHazardId,
         portals: Array.from(this._peekMapStore(globalNavManager.sharedPortals)?.values() || []),
         lastPortalId: this.lastPortalId,
@@ -801,6 +820,14 @@ export default function (parentClass) {
           }
         }
 
+        const tagsMap = globalNavManager._getMapStore(globalNavManager.hazardTags, loadNavKey);
+        tagsMap.clear();
+        if (Array.isArray(o.hazardTags)) for (const [t, sev] of o.hazardTags) tagsMap.set(t, sev);
+        globalNavManager.hazardTagScanStamp.delete(loadNavKey);
+
+        globalNavManager.pendingTileHazards.delete(loadNavKey);
+        if (Array.isArray(o.pendingTileHazards)) for (const [gx, gy, sev] of o.pendingTileHazards) this.aceSetTileHazard(gx, gy, sev);
+
         const portalsMap = globalNavManager.getSharedPortals(loadNavKey);
         portalsMap.clear();
         if (o.portals) {
@@ -939,9 +966,9 @@ export default function (parentClass) {
         const direct = behaviors[typeName];
         if (direct) return direct;
 
-        // Fallback: iterate via for...in to handle renamed behaviors,
+        // Fallback: iterate all names (non-enumerable, so not for...in) to handle renamed behaviors,
         // checking behaviorType.name for the actual plugin type
-        for (const key in behaviors) {
+        for (const key of Object.getOwnPropertyNames(behaviors)) {
             const b = behaviors[key];
             if (b?.behaviorType?.name === typeName) return b;
         }
@@ -1272,6 +1299,8 @@ export default function (parentClass) {
     _trigger(method) {
       this.dispatch(method);
       super._trigger(self.C3[AddonTypeMap[addonType]][id].Cnds[method]);
+      // Events may have moved or removed the ground (see _onFloor)
+      this._floorTick = 0;
     }
 
     /** Registers a JavaScript callback for a named event tag. Supports options like {once: true} for one-shot listeners and {params: [...]} for conditional filtering. */

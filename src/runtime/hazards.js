@@ -10,12 +10,21 @@ import { globalNavManager } from "./navigationManager.js";
 //    travels or turns through, learned with the same envelope as moving
 //    obstacles (movingPlatforms.js), and a character that has to walk through
 //    waits for it to pass, like it does for a crusher.
+//  - Hazard tags (Add hazard tag): every object carrying a registered
+//    instance tag gets an object hazard like the one above, found by a scan
+//    of the layout's objects a few times a second (_scanHazardTagsIfOwner),
+//    so objects tagged or created later are picked up, and ones that lose the
+//    tag lose their hazard. Those hazards carry tagSource.
 //  - Tile hazards (Set tile hazard): a severity per grid cell (hazardMap).
+//    Ones set before the map exists wait in the manager's pendingTileHazards.
 //  - Danger areas: added automatically by the obstacle watcher over moving
 //    obstacles (moverUid); not counted by HazardCount.
 // Every cell a hazard reaches into counts as a hazard tile, and Hazard Radius
 // spreads a fading cost around it (_splatHazard), the same for every kind.
 // Mixed into the instance class prototype; `this` is the behavior instance.
+
+// Seconds between hazard tag scans (objects tagged, untagged or created)
+const HAZARD_TAG_SCAN_INTERVAL = 0.25;
 
 // Seconds a moving object hazard must stand still (or one full cycle of its
 // movement, if longer) before it shrinks back to its exact shape
@@ -122,6 +131,107 @@ export default {
     this._removeHazardsWhere((h) => uids.has(h.trackedUid));
   },
 
+  /** Add hazard tag: every object in the layout with this instance tag
+   *  becomes an object hazard (like Add hazard from object), now and from now
+   *  on: objects tagged or created later are picked up within a quarter of a
+   *  second, and an object that loses the tag loses its hazard. Registering a
+   *  tag again changes its severity. Map-wide: one registration serves every
+   *  character on the map. */
+  aceAddHazardTag(tag, severity) {
+    const name = String(tag == null ? "" : tag).trim();
+    if (!name) { this._warn("Add hazard tag: the tag is empty"); return; }
+    this._getHazardsMap(); // initializes this instance's map if needed
+    const tags = globalNavManager._getMapStore(globalNavManager.hazardTags, this.navKey);
+    tags.set(name, severity);
+    this._scanHazardTagsIfOwner(true); // hazards exist right away (a Find path in the same event sees them)
+  },
+
+  /** Remove hazard tag: stops turning objects with this tag into hazards and
+   *  removes the hazards it added (hazards added with Add hazard from object
+   *  stay). */
+  aceRemoveHazardTag(tag) {
+    const name = String(tag == null ? "" : tag).trim();
+    const tags = this._peekMapStore(globalNavManager.hazardTags);
+    if (!tags || !tags.delete(name)) return;
+    this._removeHazardsWhere((h) => h.tagSource === name);
+  },
+
+  /** Forgets every hazard tag of this map (Clear hazards). */
+  _clearHazardTags() {
+    const tags = this._peekMapStore(globalNavManager.hazardTags);
+    if (tags) tags.clear();
+  },
+
+  /** Hazard tag scan, once per map every HAZARD_TAG_SCAN_INTERVAL seconds
+   *  (force: now): walks the layout's objects once, gives each one carrying a
+   *  registered tag an object hazard (exact collision shape, followed like
+   *  Add hazard from object), updates a changed severity, and removes the
+   *  hazards of objects that lost their tag (destroyed ones are removed by
+   *  the per-tick follow). An object with a hazard added by hand is left as it
+   *  is. Cost: one hasTag test per object and tag, a few times a second;
+   *  nothing at all on maps without hazard tags. */
+  _scanHazardTagsIfOwner(force) {
+    const navKey = this._getNavKey();
+    if (navKey === null) return;
+    const tags = globalNavManager.hazardTags.get(navKey);
+    if (!tags || tags.size === 0) return;
+    const runtime = this.instance.runtime;
+    const now = runtime.gameTime;
+    const last = globalNavManager.hazardTagScanStamp.get(navKey);
+    if (!force && last !== undefined && now >= last && now - last < HAZARD_TAG_SCAN_INTERVAL) return;
+    globalNavManager.hazardTagScanStamp.set(navKey, now);
+
+    const hazardsMap = this._getHazardsMap();
+    const byUid = new Map(); // object hazards already there, by object
+    for (const h of hazardsMap.values()) if (h.trackedUid != null) byUid.set(h.trackedUid, h);
+    const tagged = new Set(); // objects carrying a registered tag this scan
+    let added = 0, removed = 0, changed = false;
+    const objects = runtime.objects;
+    for (const key in objects) {
+      const cls = objects[key];
+      if (!cls || typeof cls.getAllInstances !== "function") continue;
+      let insts;
+      try { insts = cls.getAllInstances(); } catch (e) { continue; }
+      if (!insts.length || typeof insts[0].hasTag !== "function" || typeof insts[0].getBoundingBox !== "function") continue;
+      for (const inst of insts) {
+        let tag = null, severity = 0;
+        try {
+          for (const [t, sev] of tags) if (inst.hasTag(t)) { tag = t; severity = sev; break; }
+        } catch (e) { continue; }
+        if (tag === null) continue;
+        const uid = inst.uid;
+        tagged.add(uid);
+        const existing = byUid.get(uid);
+        if (existing) {
+          // Ours: follow a severity or tag change. One added by hand: leave it.
+          if (existing.tagSource != null && (existing.severity !== severity || existing.tagSource !== tag)) {
+            existing.severity = severity;
+            existing.tagSource = tag;
+            changed = true;
+          }
+          continue;
+        }
+        let bb;
+        try { bb = inst.getBoundingBox(); } catch (e) { continue; }
+        const id = globalNavManager.nextHazardId++;
+        hazardsMap.set(id, {
+          id, type: "rect",
+          x: bb.left, y: bb.top, width: bb.right - bb.left, height: bb.bottom - bb.top,
+          severity, trackedUid: uid, exact: true, tagSource: tag,
+        });
+        added++;
+      }
+    }
+    // Objects that lost their tag (or whose tag was removed) lose their hazard
+    for (const [id, h] of hazardsMap) {
+      if (h.tagSource != null && !tagged.has(h.trackedUid)) { hazardsMap.delete(id); removed++; }
+    }
+    if (added || removed || changed) {
+      this._markHazardCostsDirty();
+      if (this.enableDebug) this._log("Hazard tags: " + added + " object(s) became hazards, " + removed + " stopped being hazards");
+    }
+  },
+
   /** The picked instances of an object parameter (empty when none). */
   _pickedInstancesOf(objectClass) {
     if (!objectClass) return [];
@@ -147,6 +257,8 @@ export default {
 
   /** Removes all object hazards. Area and tile hazards are untouched. */
   aceClearAllTrackedHazards() {
+    // Hazard tags too, or the next scan would bring their hazards back
+    this._clearHazardTags();
     this._removeHazardsWhere((h) => h.trackedUid != null);
   },
 
@@ -164,6 +276,8 @@ export default {
 
   /** Removes all area and object hazards (tile hazards are cleared separately). */
   aceClearAllHazards() {
+    // Hazard tags too, or the next scan would bring their hazards back
+    this._clearHazardTags();
     this._getHazardsMap().clear();
     this._markHazardCostsDirty();
   },
@@ -472,6 +586,10 @@ export default {
 
   /** Returns the hazard severity value at the given grid tile. Returns 0 if out of bounds or no hazard map. */
   aceGetTileHazardSeverity(gx, gy) {
+    if (!this.obstacleMap) {
+      const waiting = this._peekMapStore(globalNavManager.pendingTileHazards)?.get(gx + "," + gy);
+      if (waiting) return waiting[2];
+    }
     if (
       !this.hazardMap ||
       gx < 0 ||

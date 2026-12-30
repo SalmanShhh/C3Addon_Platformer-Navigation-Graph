@@ -1,9 +1,9 @@
 <img src="./src/icon.svg" width="100" /><br>
 # Platformer Navigation Graph
 <i>Smart pathfinding for platformer games: characters jump gaps, drop between platforms, climb slopes, and take momentum leaps to reach their target. Add it next to the built-in Platform behavior and it works with zero setup events. Includes portals (doors, elevators, ziplines), hazard avoidance, path strategy presets, and crowd handling so groups surround a target instead of stacking.</i> <br>
-### Version 1.1.1.0
+### Version 1.2.0.0
 
-[<img src="https://placehold.co/200x50/4493f8/FFF?text=Download&font=montserrat" width="200"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/releases/download/salmanshh_platformer_navigationgraph-1.1.1.0.c3addon/salmanshh_platformer_navigationgraph-1.1.1.0.c3addon)
+[<img src="https://placehold.co/200x50/4493f8/FFF?text=Download&font=montserrat" width="200"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/releases/download/salmanshh_platformer_navigationgraph-1.2.0.0.c3addon/salmanshh_platformer_navigationgraph-1.2.0.0.c3addon)
 <br>
 <sub> [See all releases](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/releases) </sub> <br>
 
@@ -38,6 +38,9 @@ npm run dev
 ## Examples Files
 | Description | Download |
 | --- | --- |
+| Platformer Navigation Advanced Scenes | [<img src="https://placehold.co/120x30/4493f8/FFF?text=Download&font=montserrat" width="120"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/raw/refs/heads/main/examples/Platformer%20Navigation%20Advanced%20Scenes.c3p) |
+| Platformer Navigation Feature Showcase | [<img src="https://placehold.co/120x30/4493f8/FFF?text=Download&font=montserrat" width="120"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/raw/refs/heads/main/examples/Platformer%20Navigation%20Feature%20Showcase.c3p) |
+| Platformer Navigation Gameplay Examples | [<img src="https://placehold.co/120x30/4493f8/FFF?text=Download&font=montserrat" width="120"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/raw/refs/heads/main/examples/Platformer%20Navigation%20Gameplay%20Examples.c3p) |
 | Platformer Pathfinding Example | [<img src="https://placehold.co/120x30/4493f8/FFF?text=Download&font=montserrat" width="120"/>](https://github.com/SalmanShhh/Platformer-Navigation-Graph-V2/raw/refs/heads/main/examples/Platformer%20Pathfinding%20Example.c3p) |
 
 ---
@@ -74,9 +77,11 @@ npm run dev
 | Log graph stats | Print navigation graph statistics to the browser console. Useful for debugging: shows node count, connection count, portal count, etc. |  |
 | Add hazard | Mark an area as dangerous, centred on a position. Characters prefer routes around it. For objects, use 'Add hazard from object' instead. | Shape             *(combo)* <br>X             *(number)* <br>Y             *(number)* <br>Width             *(number)* <br>Height             *(number)* <br>Severity             *(number)* <br> |
 | Add hazard from object | Turn objects into hazards. Every picked instance becomes a hazard matching its collision shape. One that moves covers the whole space it moves through. Removed when the object is destroyed. | Object             *(object)* <br>Severity             *(number)* <br> |
+| Add hazard tag | Turn every object with an instance tag into a hazard, automatically. Objects given the tag or created later become hazards too, and an object that loses the tag stops being one. Each hazard matches its object's collision shape, like 'Add hazard from object'. Adding the same tag again changes its severity. | Tag             *(string)* <br>Severity             *(number)* <br> |
 | Clear hazards | Remove hazards by kind. | Which             *(combo)* <br> |
 | Remove hazard | Remove a hazard by its ID. Use this when a danger zone is no longer active. The graph will be regenerated if needed. | ID             *(number)* <br> |
 | Remove hazard from object | Remove the hazards of the picked objects without destroying them, for example spikes that retract. 'Add hazard from object' brings them back. | Object             *(object)* <br> |
+| Remove hazard tag | Stop turning objects with an instance tag into hazards, and remove the hazards it added. Hazards added with 'Add hazard from object' stay. | Tag             *(string)* <br> |
 | Set hazard radius | Set how far hazard costs spread around each hazard. The cost fades out over this many tiles. | Tiles             *(number)* <br> |
 | Set tile hazard severity | Set the hazard severity for a specific tile. Higher values make the AI avoid this tile more strongly. 0 = no hazard. Hazard avoidance is automatically enabled when any hazard is added. Use this to mark dangerous areas like spikes or lava. | Grid X             *(number)* <br>Grid Y             *(number)* <br>Severity             *(number)* <br> |
 | Jump toward position | Jump directly toward a position with full strength, no pathfinding. Works from the floor, or mid-air when double jump is enabled. Triggers 'On jump toward launched' when the jump starts. | X             *(number)* <br>Y             *(number)* <br> |

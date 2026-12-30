@@ -236,8 +236,8 @@ Each of these refreshes only the cells that changed and the nearby part of the n
 
 **Riding.** A platform that travels back and forth between two ledges gets a **ride link** automatically: right away if it moves with the Sine behavior (its range is read from Sine), otherwise once it has made one full trip. Characters path across it like any other route, and the timing comes from the platform's observed movement, so Sine, Tween, Move To, Timeline and event-driven platforms all work, and so do Physics-driven ones that move back and forth (the object needs Solid or Jump-thru, like any platform). A Physics object that moves irregularly (pushed around, tumbling) is never ridden: it is a moving obstacle instead, and once it comes to rest it counts as solid ground again. Every moving Solid object adds a little work each tick, so leave Solid off decorative physics debris. The link's cost is the ride time plus the average wait, so a character still walks around when that is quicker.
 
-- **Boarding.** Characters walk to the ledge and time their step to reach the edge as the platform arrives, stopping at the edge if it is not there yet. A character that can jump leaps on when the deck is within reach (still coming, already leaving, or paused at its far end); Walk Only and Ground-Hugging always wait and walk on. A platform that snaps between positions (square or sawtooth waves) is boarded only while it holds still. A platform moving up and down can also be boarded from a ledge below its lowest point, such as the floor beside a platform that bobs down toward it: characters that can make the jump wait beside it (never under it) and jump up onto the deck as it comes low. Walk Only never does this, and Safest Route and Ground-Hugging only when there is no other way (the jump depends on timing). **Shortest Distance** is in a hurry: instead of waiting for a deck below its ledge to line up, it steps off onto the deck right away (within its drop limit), and it leaves early as soon as the exit is in reach. That also takes it down past a platform quickly: drop onto the deck, then drop off at the bottom.
-- **Riding and leaving.** On a deck wider than the character they wait at the edge facing their exit, then step off when the deck lines up with the exit ledge. Balanced and Shortest Distance leave early when they can, dropping onto a lower exit or jumping to one within reach. Safest Route and Ground-Hugging ride until the deck lines up with the exit (at most a small step down; Safest Route still hops a short gap between platforms).
+- **Boarding.** Characters walk to the ledge and time their step to reach the edge as the platform arrives, stopping at the edge if it is not there yet. A character that can jump leaps on when the deck is within reach (still coming, already leaving, or paused at its far end), counting on where the deck will be when it lands and on any low ceiling above the jump; Walk Only and Ground-Hugging wait and walk on. Where a platform always stops more than half a tile from the ledge, Ground-Hugging hops on and off, and Walk Only does not use it. A platform that snaps between positions (square or sawtooth waves) is boarded only while it holds still. A platform moving up and down can also be boarded from a ledge below its lowest point, such as the floor beside a platform that bobs down toward it: characters that can make the jump wait beside it (never under it) and jump up onto the deck as it comes low. One ledge level with the deck is enough for this, such as an upper floor the platform rises to from just above the ground. Walk Only never does this, and Safest Route and Ground-Hugging only when there is no other way (the jump depends on timing). **Shortest Distance** is in a hurry: instead of waiting for a deck below its ledge to line up, it steps off onto the deck right away (within its drop limit), and it leaves early as soon as the exit is in reach. That also takes it down past a platform quickly: drop onto the deck, then drop off at the bottom.
+- **Riding and leaving.** On a deck wider than the character they wait at the edge facing their exit, then step off when the deck lines up with the exit ledge. Balanced and Shortest Distance leave early when they can, dropping onto a lower exit or jumping to one within reach. Safest Route and Ground-Hugging ride until the deck lines up with the exit (at most a small step down; both still hop a short gap that cannot be walked).
 - **Lifts and bobbing platforms.** Up and down works the same way. Lifts stop level with a ledge at each end; a platform that only lines up with ledges partway through its travel (a bridge bobbing through floor level, a lift passing floors) is boarded as it lines up, and riders wait at its edge until it lines up with the exit.
 - **Chains.** Several moving platforms in a row form one route from ledge to ledge (stepping stones over a pit, ferries meeting mid-air). Characters ride each in turn and cross to the next when their decks line up. Platforms moving up and down are chained as soon as they move; sideways ones once they have been seen to meet. Walk Only never crosses a gap too wide to walk, but still uses the parts of a chain it can walk onto.
 - **Platforms as destinations.** Find path to a point on (or just above) a platform's deck and the character rides there, walks to that spot (kept relative to the deck, so it moves with the platform), arrives (On arrived) and stays aboard. The path's last waypoint sits on the deck at that spot and follows the platform. For a platform moving up and down, a click anywhere above it within its travel counts, and the character boards from whichever ledge the deck lines up with is quickest to reach (stairs or a ledge beside it, the floor it sinks to). When a target cannot be reached, the closest point can be on a platform the character can board. A character standing on a platform starts its next path from there, riding along the chain or off it to whichever ledge leads on.
@@ -253,7 +253,7 @@ Event: Enemy -> PlatformerNavGraph -> On portal entry
   // The character is about to wait for a moving platform
 ```
 
-Ride links are managed for you: they move when the platform's route changes, and are removed when the platform is destroyed or stops moving. Some limits apply: the platform's ends must line up with a ledge (level with it, within half a tile, and within two tiles beside it), platforms that only rotate or resize cannot be ridden, and a character who falls off re-paths from where it lands.
+Ride links are managed for you: they move when the platform's route changes, and are removed when the platform is destroyed or stops moving. Some limits apply: the platform's ends must line up with a ledge (level with it, within half a tile, and within two tiles beside it, with no wall in between), except that the lower end of a platform moving up and down can also be above ground it can be jumped onto from, platforms that only rotate or resize cannot be ridden, and a character who falls off re-paths from where it lands.
 
 ### Setting individual tiles
 
@@ -637,6 +637,8 @@ Event: Power -> On switched on
 
 ### Pausing at portals for custom transitions
 
+See it working: **The Shared Elevator** in **examples/Platformer Navigation Gameplay Examples.c3p** has a car with doors, a waiting line and room for three characters.
+
 `PauseAtPortal` holds the character at the entry point before the portal executes. It only works inside `On portal entry`. A new Find path while held replaces the wait; if the new path uses the same portal, `On portal entry` fires again right away, so chase loops keep working.
 
 ```
@@ -751,6 +753,18 @@ Event: Spikes -> On animation "Extend" finished
   Action: Enemy -> PlatformerNavGraph -> Add hazard from object  Spikes, 20
 ```
 
+### Hazard tags (no events per object)
+
+Give your dangerous objects an instance tag (the **Tags** property in the Properties Bar, or the *Set instance tags* action) and register the tag once with **Add hazard tag**. Every object carrying it becomes a hazard, of any object type, exactly like **Add hazard from object**: it matches its collision shape and follows it as it moves:
+
+```
+Event: System -> On start of layout
+  Action: Enemy -> PlatformerNavGraph -> Add hazard tag  "hazard", 20
+  Action: Enemy -> PlatformerNavGraph -> Add hazard tag  "lava", 30
+```
+
+It keeps up by itself. Objects created later or given the tag later become hazards within a quarter of a second, and an object that loses the tag (spikes that retract: remove the tag, add it back) stops being one. Adding the same tag again changes its severity, and **Remove hazard tag** stops it and removes the hazards it added. Tags apply to the whole map, so one character registering them is enough. An object that already has a hazard from **Add hazard from object** keeps that one.
+
 ### Area hazards
 
 For danger that is not an object (a blast, an area you calculate), **Add hazard** marks an area centred on a position. Rectangle fills Width x Height; Circle fits inside it (its diameter is the smaller side):
@@ -772,6 +786,7 @@ For permanent static danger such as lava rows, mark tiles directly:
 ```
 Action: Enemy -> PlatformerNavGraph -> SetTileHazard  5, 12, 15
 // Tile (5,12) gets severity 15
+// Also works On start of layout: tiles set before the map is ready are added once it is
 
 Action: Enemy -> PlatformerNavGraph -> Clear hazards  "Tiles"
 Action: Enemy -> PlatformerNavGraph -> Clear hazards  "Areas"
@@ -812,7 +827,7 @@ Every instance on the layout reads the same navigation graph (per map tag). The 
 
 Scanning and graph building are **single-flight**: with hundreds of instances carrying the behavior, exactly one instance performs the scan and build per map while the rest wait on the shared result. The map data itself (obstacle, slope, and hazard grids) is also **one copy per map**, shared by reference to every instance. Setup actions are deduplicated too: because event actions run once per picked instance, calling a map-setup action like `BuildObstacleMapFromLayout` on a type with 50 instances would repeat the work 50 times, so the addon runs it once and the other 49 adopt the result. Portal and elevator-stop actions work the same way: one portal is registered, and all 50 instances report the same `LastPortalID`. Instances spawned after the graph is built inherit both the graph and the map data immediately, without triggering a rebuild, so wave spawners are safe.
 
-**Different jump strengths can share a map.** The graph is built for the best jumper on the map (double jump first, then jump height, then distance), and every other character uses a jump only if it can make that jump itself: the same flight check runs with its own jump strength, gravity, speed and size, once per jump for each kind of character. A stronger jumper that spawns later rebuilds the map for its jumps. Characters that differ in **size, gravity or max speed** should still get their own Map Tag (see below): falls and walkable space follow the builder. With Debug Logging on, the addon warns when that is the case.
+**Different jump strengths can share a map.** The graph is built for the best jumper on the map (double jump first, then jump height, then distance), and every other character uses a jump only if it can make that jump itself: the same flight check runs with its own jump strength, gravity, speed and size, once per jump for each kind of character. A jump the best jumper needs its double jump for is open to a character without one if its single jump is strong enough. A stronger jumper that spawns later rebuilds the map for its jumps. Characters that differ in **size, gravity or max speed** should still get their own Map Tag (see below): falls and walkable space follow the builder. With Debug Logging on, the addon warns when that is the case.
 
 ### Map tags: several shared maps on one layout
 
@@ -876,6 +891,17 @@ Event: On start of layout
   Action: AnyEnemy -> PlatformerNavGraph -> Set crowd feature  "Crowd arrivals", "Enabled"
   Action: AnyEnemy -> PlatformerNavGraph -> Set separation setting  "Distance", 32
 ```
+
+### Measuring performance
+
+Open **examples/Platformer Navigation Advanced Scenes.c3p** and start the **Performance Lab**. Press B to see how the CPU time per frame grows from 50 to 1000 characters, or C to see what standing still, patrolling, wandering, avoidance, crowd features and chasing cost at the current number. The first row of C is the same crowd with this behavior switched off, so the difference to it is what navigation costs.
+
+What helps most with a big crowd:
+
+- **Give each character its own next path time** instead of re-pathing everyone together: store `time + random(0.8, 1.2)` in an instance variable, and find a new path when it has passed. Searches then never all land in one frame.
+- **Avoid For each loops for groups.** Conditions such as "Is moving along path" (inverted) already pick every character they apply to, and Find path then runs for each of them.
+- **Switch off what nobody sees.** Part of the cost of a character is its Platform behavior. Disabling Platform on characters far from the screen saves both that and the navigation work.
+- **Do not draw every path.** Creating objects for hundreds of paths costs far more than finding them.
 
 ### Multiplayer (host only, automatic)
 
@@ -992,7 +1018,9 @@ Categories mirror the built-in Pathfinding behavior's groups: Pathfinding (findi
 | **Add hazard from object** Object, Severity | Turn objects into hazards: every picked instance gets a hazard matching its collision shape, which follows it (covering the whole space it moves or turns through) and is removed when it is destroyed. The simplest way to add hazards. |
 | **Add hazard** Shape, X, Y, Width, Height, Severity | Mark an area centred on X, Y as dangerous. Rectangle fills Width x Height; Circle fits inside it. Good for explosions and calculated areas. |
 | **Remove hazard from object** Object | Remove the picked objects' hazards without destroying them (spikes that retract). |
-| **Clear hazards** Which | Clear hazards by kind: Areas (every hazard added with an action, object hazards included), Tiles, From objects, or Everything. |
+| **Add hazard tag** Tag, Severity | Turn every object with an instance tag into a hazard, now and from now on: objects tagged or created later become hazards too, and ones that lose the tag stop being hazards. Adding the tag again changes its severity. |
+| **Remove hazard tag** Tag | Stop turning objects with that tag into hazards and remove the hazards it added. |
+| **Clear hazards** Which | Clear hazards by kind: Areas (every hazard added with an action, object hazards included), Tiles, From objects, or Everything. Areas, From objects and Everything also forget hazard tags. |
 | **RemoveHazard** ID | Remove one hazard by ID (from LastHazardID). |
 | **SetTileHazard** GridX, GridY, Severity | Set the danger level of one tile. 0 removes the hazard. |
 | **SetHazardRadius** Tiles | How far hazard costs spread around each hazard, in tiles. 0 = hazard tiles only. |
@@ -1113,7 +1141,7 @@ Categories mirror the built-in Pathfinding behavior's groups: Pathfinding (findi
 |---|---|---|
 | **LastHazardID** | Number | ID of the most recently added hazard. Read right after adding, store to remove it later. 0 if none. |
 | **HazardCount** | Number | Hazards added with actions (areas and objects). Tile hazards and the automatic danger areas over moving obstacles are not counted. |
-| **TrackedHazardCount** | Number | Hazards from Add hazard from object. |
+| **TrackedHazardCount** | Number | Hazards that follow objects: from Add hazard from object and from hazard tags. |
 | **PositionIsHazardous(x, y)** | Number | 1 if hazardous, 0 if safe. |
 | **HazardSeverity(x, y)** | Number | Highest severity affecting the position. |
 | **TileHazardSeverity(gx, gy)** | Number | Tile-only severity at grid coordinates. |
@@ -1435,7 +1463,7 @@ Any Find path call cancels the patrol, so alert logic needs no bookkeeping; rest
 Patrols also look after themselves, with no events (Set patrol option switches each of these on or off per character):
 
 - **Danger:** a guard turns before stepping somewhere more hazardous than where it stands (hazard tiles, area hazards, hazards from objects such as a passing fireball, including their falloff radius), and stands still if both directions are dangerous. Avoid tiles already end the platform.
-- **Other characters:** a guard turns when another character stands in its way, so two patrollers meeting head-on both turn around.
+- **Other characters:** a guard turns when another character stands in its way, so two patrollers meeting head-on both turn around. It turns early enough to stop before touching, whatever its speed.
 - **Level changes:** when blocks are placed or removed, a drawbridge lowers, or a platform is resized, the guard re-measures its platform's ends and patrols the new shape.
 
 **Tuning a patrol.** Set patrol setting changes one value at a time, for both kinds of patrol: Dwell time and Edge distance without restarting, Dwell variation (a random amount added to or taken from each wait, so guards drift out of step), Speed (walking speed while patrolling as a percentage of max speed; chases and jumps stay at full speed), and Resume after (seconds of standing idle after a Find path before the patrol it cancelled starts again; 0 = never). With Resume after set, chase-and-return needs no On arrived events at all:
@@ -1467,6 +1495,8 @@ Event: Guard -> PlatformerNavGraph -> On patrol dwell started
 It starts at the nearest marker. Markers can move (the guard heads to where they are now), destroyed markers are skipped, and a marker that cannot be reached is retried once and then skipped. The same triggers, Stop patrol, Is patrolling and PatrolDirection work for both kinds of patrol. To give several guards their own routes, use a separate marker object per guard, or pick the guard's markers with a condition before the action (only picked instances are used).
 
 ### 3. Escort NPC on the safest route
+
+See it working: **The Companion** and **The Rescue** in **examples/Platformer Navigation Gameplay Examples.c3p**.
 
 **Scenario:** A companion follows the player through a dungeon, avoiding jumps when a walk exists.
 
@@ -1747,7 +1777,8 @@ Auto-build scans the tilemap as solid first; the slope registration then convert
 
 ```
 // No special events needed. The graph records double-jump connections when built
-// by a double-jump-capable instance, and regular enemies automatically skip them.
+// by a double-jump-capable instance, and regular enemies automatically skip them
+// (unless their single jump is strong enough).
 Event: Every 0.5 seconds
   Action: Elite -> PlatformerNavGraph -> Find path to object  Player
   Action: AnyGrunt -> PlatformerNavGraph -> Find path to object  Player
@@ -1816,7 +1847,7 @@ Event: Before each flee re-path
 
 If other systems also use shape hazards, remove only the flee hazard by saved ID instead of clearing all shapes.
 
-**Fleeing to the nearest cover.** Instead of running blindly, the enemy can retreat to designated hiding spots. Place invisible **CoverMarker** sprites at crates, doorways, and alcoves, then pick the best one: the marker closest to the enemy that is also a safe distance from the player, so the enemy never runs past the player to reach it.
+**Fleeing to the nearest cover.** Instead of running blindly, the enemy can retreat to designated hiding spots. Place invisible **CoverMarker** sprites at crates, doorways, and alcoves, then pick the best one: the marker closest to the enemy that is also a safe distance from the player, so the enemy never runs past the player to reach it. For hiding on the far side of a crate without markers, use **Find path to side of object**, as in **Take Cover!** in **examples/Platformer Navigation Gameplay Examples.c3p**.
 
 ```
 Variable: coverPicked = 0
@@ -2072,6 +2103,8 @@ Event: On "Scavenge"
 Find object on same platform searches the picked chests for the closest one on the rat's own stretch of ground; Pick by unique ID then narrows Chest to exactly that instance for the path call (a UID of -1 picks nothing, so the branch simply does not run). Walk-only targets keep scavengers looking grounded and quick, and the fallback still uses full pathfinding when the platform is bare. "Furthest" turns the same event into retreat logic: run to the far end's loot while danger blocks the near end. Because the action reads the object's picked instances, a filter condition above it (unopened chests only, for example) narrows the search for free. For a one-off yes/no on a single known target, use the Is on same platform as object condition; for positions instead of objects, OnSamePlatform(x, y).
 
 ### 34. Shift change after six patrol laps
+
+See it working: **The Changing of the Guard** in **examples/Platformer Navigation Gameplay Examples.c3p**.
 
 **Scenario:** A guard patrols its wall for three full round trips, then walks off to the barracks while a fresh guard takes over. The dwell triggers drive the schedule, not just animations.
 

@@ -242,22 +242,17 @@ export default {
           if (f > hazardMultiplier) hazardMultiplier = f;
         }
 
+        // Crowd cost of the node: the same for every connection that leads to
+        // it, so it is worked out once per search. Never kept longer: when many
+        // characters are sent in one tick, each search must see the paths the
+        // searches before it just found.
         let agentAvoidanceCost = 1.0;
         if (agentGrid) {
-          const nearby = agentGrid.query(neighbor.x, neighbor.y, this.cellSize * 2);
-          for (const agent of nearby) {
-            if (!agent.item.hasPath) continue; // only characters on the move
-            const dist = this.distance(
-              neighbor.x,
-              neighbor.y,
-              agent.x,
-              agent.y
-            );
-            if (dist < this.cellSize * 2) {
-              agentAvoidanceCost +=
-                (2 - dist / (this.cellSize * 2)) * 3.0;
-            }
+          if (neighbor.crowdSearch !== searchId) {
+            neighbor.crowdSearch = searchId;
+            neighbor.crowdCost = agentGrid.crowdCost(neighbor.x, neighbor.y, this.cellSize * 2);
           }
+          agentAvoidanceCost = neighbor.crowdCost;
         }
 
         const tentativeG =
@@ -422,9 +417,12 @@ export default {
    *  _reversePathDirection maps segments to real forward connections, so the
    *  drop is measured in the forward frame either way. */
   _isEdgeAllowed(conn, from, to, isReverse) {
-    // Connections built by a double-jump instance must not be traversed by
-    // non-double-jump instances sharing the graph.
-    if (conn.requiresDoubleJump && !this.platformProps.isDoubleJumpEnabled) return false;
+    // A jump the graph's builder needs a double jump for: a character without
+    // one uses it only if its own single jump is strong enough (_jumpFits,
+    // below). Reverse searches skip these; the real forward jump is checked
+    // when the path is mapped back.
+    const doubleOnly = conn.requiresDoubleJump && !this.platformProps.isDoubleJumpEnabled;
+    if (doubleOnly && (isReverse || !this._jumpCheckNeeded())) return false;
 
     // No character stands where its body would touch a standing hazard
     // (isHazard, see _markHazardFootprint): it jumps over the hazard, or
@@ -601,7 +599,7 @@ export default {
       ok = from.y + 0.5 * g * t * t - to.y <= this.maxJumpHeight &&
         Math.abs(to.gx - from.gx) <= Math.ceil(this.maxJumpDistance / cs);
     } else if (conn.requiresDoubleJump) {
-      ok = !!p.isDoubleJumpEnabled && this._canDoubleJump(from, to) > 0;
+      ok = p.isDoubleJumpEnabled ? this._canDoubleJump(from, to) > 0 : !!this._singleJumpFor(from, to);
     } else {
       const h = p.isDoubleJumpEnabled ? this.singleJumpHeight : this.maxJumpHeight;
       const d = p.isDoubleJumpEnabled ? this.singleJumpDistance : this.maxJumpDistance;
@@ -611,6 +609,32 @@ export default {
       else ok = Math.abs(to.gx - from.gx) <= Math.ceil(d / cs) && this._canJump(from, to, h, d) > 0;
     }
     return ok;
+  },
+
+  /** How this character makes a jump with ONE jump, from a standstill or with
+   *  a run-up: { peakHeight, requiresMomentum }, or null when it cannot. For
+   *  links the graph's builder needs its double jump for. */
+  _singleJumpFor(from, to) {
+    const h = this.maxJumpHeight, d = this.maxJumpDistance;
+    let peakHeight = this._canJump(from, to, h, d);
+    if (peakHeight > 0) return { peakHeight, requiresMomentum: false };
+    if (Math.abs(to.gx - from.gx) < 3) return null; // too short for a run-up (as in the build)
+    peakHeight = this._canJump(from, to, h, d * 1.45, true);
+    return peakHeight > 0 ? { peakHeight, requiresMomentum: true } : null;
+  },
+
+  /** A finished path, with every double jump a character without one planned
+   *  (its single jump is strong enough) turned into that single jump, which is
+   *  how it is carried out. Copies those waypoints: they can be shared. */
+  _useOwnJumps(path) {
+    if (!path || !this.platformProps || this.platformProps.isDoubleJumpEnabled) return path;
+    for (let i = 1; i < path.length; i++) {
+      const wp = path[i], from = path[i - 1].node;
+      if (!wp.requiresDoubleJump || !from || !wp.node) continue;
+      const own = this._singleJumpFor(from, wp.node);
+      if (own) path[i] = { ...wp, ...own, requiresDoubleJump: false };
+    }
+    return path;
   },
 
   /** True when rules remove edges from the search (Walk Only, No Falling, a
@@ -1487,7 +1511,7 @@ export default {
     }
 
     if (path) {
-      this.currentPath = path;
+      this.currentPath = this._useOwnJumps(path);
       // Skip waypoint 0 (the start node): the character is already there. A
       // one-waypoint path (already at the closest spot) therefore completes
       // at once; following its "start" step only ended at the stuck timer.

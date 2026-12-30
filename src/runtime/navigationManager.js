@@ -67,7 +67,12 @@ class SpatialHash {
   }
   clear() { this._cells.clear(); }
   _key(x, y) {
-    return ((x / this._cellSize) | 0) + "," + ((y / this._cellSize) | 0);
+    return this._cellKey((x / this._cellSize) | 0, (y / this._cellSize) | 0);
+  }
+  /** Small integer key (text keys were the main cost of avoidance). Cells
+   *  32768 apart share a key, which is harmless: callers check distances. */
+  _cellKey(gx, gy) {
+    return ((gx & 0x7fff) << 15) | (gy & 0x7fff);
   }
   insert(x, y, item) {
     const key = this._key(x, y);
@@ -84,11 +89,35 @@ class SpatialHash {
     const maxGy = ((y + radius) / this._cellSize) | 0;
     for (let gx = minGx; gx <= maxGx; gx++) {
       for (let gy = minGy; gy <= maxGy; gy++) {
-        const cell = this._cells.get(gx + "," + gy);
+        const cell = this._cells.get(this._cellKey(gx, gy));
         if (cell) for (const pos of cell) results.push(pos);
       }
     }
     return results;
+  }
+  /** Cost multiplier of a place for avoidance: 1 with nobody around, more for
+   *  every character on the move within the radius, the closer the more.
+   *  Called for every node a search touches, so it builds no list. */
+  crowdCost(x, y, radius) {
+    let cost = 1.0;
+    const minGx = ((x - radius) / this._cellSize) | 0;
+    const maxGx = ((x + radius) / this._cellSize) | 0;
+    const minGy = ((y - radius) / this._cellSize) | 0;
+    const maxGy = ((y + radius) / this._cellSize) | 0;
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      for (let gy = minGy; gy <= maxGy; gy++) {
+        const cell = this._cells.get(this._cellKey(gx, gy));
+        if (!cell) continue;
+        for (let i = 0; i < cell.length; i++) {
+          const a = cell[i];
+          if (!a.item.hasPath) continue; // only characters on the move
+          const dx = x - a.x, dy = y - a.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist < radius) cost += (2 - dist / radius) * 3.0;
+        }
+      }
+    }
+    return cost;
   }
 }
 
@@ -201,6 +230,16 @@ class NavigationManager {
     this.sharedPortals = new Map();        // navKey → Map<portalId → portal>
     this.sharedHazards = new Map();        // navKey → Map<hazardId → hazard>
     this.sharedElevatorGroups = new Map(); // navKey → Map<groupId → stops[]>
+    // Hazard tags (Add hazard tag): navKey -> Map<instance tag -> severity>.
+    // Every object carrying one is an object hazard (hazards.js
+    // _scanHazardTagsIfOwner). Same layout lifetime as the stores above.
+    this.hazardTags = new Map();
+    // Tile hazards set before the map exists: navKey -> Map<"gx,gy" ->
+    // [gx, gy, severity]>, written when it is created (obstacleMap.js
+    // _applyPendingTileHazards). Same layout lifetime.
+    this.pendingTileHazards = new Map();
+    // navKey -> gameTime of the last hazard tag scan (single-flight, throttled)
+    this.hazardTagScanStamp = new Map();
 
     // Single-flight stamp for the per-tick tracked-hazard update: navKey →
     // gameTime of the last update, so only one instance per map does the work.
@@ -326,6 +365,11 @@ class NavigationManager {
       const uid = inst.uid;
       for (const st of this.movers.values()) {
         if (st.recs.has(uid)) st.destroyed.push(uid);
+        else if (st.created.length) {
+          // Created and destroyed in the same tick: never start watching it
+          const i = st.created.indexOf(inst);
+          if (i >= 0) st.created.splice(i, 1);
+        }
       }
     });
   }
@@ -340,7 +384,7 @@ class NavigationManager {
       verdict = false;
       const behaviors = inst.behaviors;
       if (behaviors) {
-        for (const key in behaviors) {
+        for (const key of Object.getOwnPropertyNames(behaviors)) {
           const typeName = behaviors[key]?.behaviorType?.name || key;
           if (typeName === "Solid" || typeName === "Jumpthru" || key === "Solid" || key === "Jumpthru") {
             verdict = true;
@@ -356,7 +400,8 @@ class NavigationManager {
   /** Drops every map store (all map tags) belonging to one layout. */
   dropMapStoresForLayout(layoutName) {
     const prefix = layoutName + "|";
-    for (const stores of [this.sharedPortals, this.sharedHazards, this.sharedElevatorGroups, this.slopeRules,
+    for (const stores of [this.sharedPortals, this.sharedHazards, this.sharedElevatorGroups, this.hazardTags,
+                          this.hazardTagScanStamp, this.pendingTileHazards, this.slopeRules,
                           this.scanRules, this.movers, this.graphVersion,
                           this.scanJobs, this.pendingPatches, this.hazardBlockedMaps]) {
       for (const key of stores.keys()) {
